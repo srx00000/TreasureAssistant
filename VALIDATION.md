@@ -1,4 +1,9 @@
-# Validation — v0.6.3
+# Validation — v0.6.4
+
+## v0.6.4 verification
+
+- 162 tests passed, including substitutions, omissions, additional glyphs, ambiguous matches, conflicting categories, draft reuse, and preservation of manually edited drafts.
+- The reported detail screenshot was tested with the pinned OCR engine, both as a game-panel crop and as a detail crop. Both returned the correct name, category and two original attributes with a review warning. A previously unclassified scan was restaged in place and confirmed as a single inventory record.
 
 ## v0.6.3 verification
 

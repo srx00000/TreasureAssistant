@@ -1,6 +1,7 @@
 """Catalog content is generic; inventory observations in these tests are synthetic."""
 import tempfile,unittest
 from pathlib import Path
+from unittest.mock import patch
 from treasure.core import Store,Item,Stat,ATTRIBUTE_CATALOG,NAME_CATEGORIES
 from treasure.ocr import Line,parse
 
@@ -88,6 +89,50 @@ class CatalogTests(unittest.TestCase):
         conflicting = parse(detail('何尊',badge='偶人')).items[0]
         self.assertEqual(conflicting.category, '')
         self.assertTrue(any('不一致' in w for w in conflicting.warnings))
+    def test_partial_name_recovers_single_error_and_unreadable_badge(self):
+        for reading in ('父丁铜篮', '父丁铜', '父丁铜筐簋'):
+            with self.subTest(reading=reading):
+                scan = parse(detail(reading, badge='青钢篮'))
+                item = scan.items[0]
+                self.assertEqual((item.name, item.category), ('父丁铜簋', '青铜簋'))
+                self.assertEqual(scan.diagnostics['columns'][0]['name_candidates'], ['父丁铜簋'])
+                self.assertTrue(any('請核對' in warning for warning in item.warnings))
+    def test_conflicting_badge_does_not_accept_near_name(self):
+        for badge in ('青铜鼎', '青钢鼎'):
+            item = parse(detail('父丁铜篮', badge=badge)).items[0]
+            self.assertEqual((item.name, item.category), ('父丁铜篮', ''))
+            self.assertTrue(any('不一致' in warning for warning in item.warnings))
+    def test_category_badge_needs_unique_fixed_match(self):
+        item = parse(detail('测试器物', badge='青钢簋')).items[0]
+        self.assertEqual(item.category, '青铜簋')
+        self.assertTrue(any('請核對' in warning for warning in item.warnings))
+        self.assertEqual(parse(detail('测试器物', badge='青铜箱')).items[0].category, '')
+    def test_ambiguous_names_only_fill_category_when_candidates_agree(self):
+        same_slot = parse(detail('曾忠游父方壶')).items[0]
+        self.assertEqual((same_slot.name, same_slot.category), ('曾忠游父方壶', '青铜壶'))
+        self.assertTrue(any('多筆藏品' in warning for warning in same_slot.warnings))
+        with patch.dict(NAME_CATEGORIES, {'父丁铜鼎': '青铜鼎'}):
+            self.assertEqual(parse(detail('父丁铜篮')).items[0].category, '')
+        self.assertEqual(parse(detail('可尊')).items[0].category, '')
+    def test_rescan_classifies_existing_unclassified_draft_in_place(self):
+        scan = parse(detail('父丁铜篮',badge='青钢篮'))
+        item = scan.items[0]
+        prior = Item('', '父丁铜篮', item.quality, item.power, item.stats, source='detail')
+        _, draft_id = self.store.observe(prior)
+        self.assertEqual(self.store.observe(item, raw_text=scan.text), ('draft',draft_id))
+        [draft] = self.store.drafts()
+        self.assertEqual((draft.name,draft.category), ('父丁铜簋','青铜簋'))
+        self.assertEqual(self.store.items(True), [])
+        self.store.confirm_visible(draft)
+        self.assertEqual(self.store.items(True)[0].category, '青铜簋')
+        self.assertEqual(self.store.drafts(), [])
+    def test_rescan_leaves_manually_edited_draft_alone(self):
+        item = parse(detail('父丁铜篮')).items[0]
+        prior = Item('', '父丁铜篮', item.quality, item.power, item.stats, source='manual-draft')
+        older = self.store.stage(prior)
+        _, newer = self.store.observe(item)
+        self.assertNotEqual(older, newer)
+        self.assertEqual(len(self.store.drafts()), 2)
     def test_unknown_badge_and_complete_stats_still_require_category_review(self):
         scan = parse(detail('测试器物',badge='乱码类别'))
         item = scan.items[0]

@@ -45,12 +45,33 @@ NAME_CATEGORIES = {
     '错金银立鸟几何纹铜壶':'青铜壶','和田玉博山炉':'博山炉',
     '利簋':'青铜簋','伯旅父簋':'青铜簋','父丁铜簋':'青铜簋','大禾方鼎':'青铜鼎','杜岭方鼎':'青铜鼎',
 }
-# Observed low-resolution glyph readings; never fuzzy-match arbitrary item names.
+# Observed low-resolution readings that fall outside the single-edit rule.
 NAME_READINGS = {
     '龙纹兄':'龙纹兕觥','龙纹兄能':'龙纹兕觥',
     '妇好青铜鸡尊':'妇好青铜鸮尊',
     '利算':'利簋','利篮':'利簋','伯旅父算':'伯旅父簋',
 }
+
+def one_ocr_edit(reading: str, expected: str, *, shared: int) -> bool:
+    """Match one substituted, missing or extra glyph with a minimum of exact glyphs."""
+    if len(reading) == len(expected):
+        return len(expected) > shared and sum(a != b for a, b in zip(reading, expected)) == 1
+    shorter, longer = sorted((reading, expected), key=len)
+    if len(shorter) < shared or len(longer) - len(shorter) != 1:
+        return False
+    return any(longer[:index] + longer[index + 1:] == shorter for index in range(len(longer)))
+
+def catalog_name_matches(reading: str) -> tuple[str, ...]:
+    """Allow near matches against fixed names, never against OCR-populated records."""
+    reading = norm(reading)
+    canonical = NAME_READINGS.get(reading, reading)
+    if canonical in NAME_CATEGORIES:
+        return (canonical,)
+    if len(reading) < 3 or any(not ('\u4e00' <= char <= '\u9fff') for char in reading):
+        return ()
+    return tuple(name for name in NAME_CATEGORIES
+                 if len(name) >= 4 and one_ocr_edit(reading, name, shared=3))
+
 SEED_ATTRS = [
     '木材采集速度','食物采集速度','铁矿采集速度','煤矿采集速度',
     '木材产量','食物产量','铁矿产量','煤矿产量','建造速度','研究速度','治疗速度',
@@ -269,7 +290,17 @@ class Store:
         current={(s.name,s.unit):s.value for s in item.stats}
         matches=[]
         for draft in self.drafts():
-            if draft.power!=item.power or draft.category!=item.category:continue
+            if draft.power!=item.power:continue
+            if draft.category != item.category:
+                # Reuse an earlier OCR draft only when the new reading resolves its missing category.
+                if (not draft.category and draft.id is None
+                        and draft.source in ('capture','detail','compare','recycle','import')
+                        and item.category in DEFAULT_CATEGORIES
+                        and item.name in NAME_CATEGORIES and NAME_CATEGORIES[item.name] == item.category
+                        and catalog_name_matches(draft.name) == (item.name,)
+                        and replace(draft, category=item.category).fingerprint() == item.fingerprint()):
+                    matches.append(draft)
+                continue
             if draft.quality and item.quality and draft.quality!=item.quality:continue
             if draft.level!=item.level:continue
             other={(s.name,s.unit):s.value for s in draft.stats}
@@ -296,8 +327,14 @@ class Store:
             if len(compatible)==1:existing=compatible[0]
         # Keep a more complete observation; do not replace it with a shorter later read.
         chosen=item
-        if update_id is None and existing is not None and (existing.source=='manual-draft' or existing.id is not None or (existing.complete,len(existing.stats),existing.confidence)>(item.complete,len(item.stats),item.confidence)):
-            chosen=existing;fp=existing.fingerprint()
+        if update_id is None and existing is not None:
+            fills_missing_category = not existing.category and bool(item.category)
+            existing_is_better = ((existing.complete, len(existing.stats), existing.confidence)
+                                  > (item.complete, len(item.stats), item.confidence))
+            if existing.source == 'manual-draft' or existing.id is not None or (
+                    existing_is_better and not fills_missing_category):
+                chosen = existing
+                fp = existing.fingerprint()
         payload=self._draft_payload(chosen);now=datetime.now(timezone.utc).isoformat(timespec='seconds')
         with self.conn:
             self.conn.executemany('INSERT OR IGNORE INTO attributes VALUES(?,?,0)',[(a.name,a.unit) for a in chosen.stats])

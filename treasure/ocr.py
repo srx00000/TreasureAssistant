@@ -5,6 +5,7 @@ import re
 from statistics import median
 from .core import (
     Item, Stat, norm, DEFAULT_CATEGORIES, NAME_CATEGORIES, NAME_READINGS, CATEGORY_BADGE_READINGS, category_group,
+    catalog_name_matches, one_ocr_edit,
 )
 
 @dataclass
@@ -122,11 +123,23 @@ def parse(lines:list[Line],category_for_name=None):
             if len(possible) == 1:
                 badge_text = possible[0].text
         corrected_category = CATEGORY_BADGE_READINGS.get(badge_text, '')
+        if not corrected_category and badge_text and re.fullmatch(r'[\u4e00-\u9fff]+', badge_text):
+            badge_matches = [slot for slot in DEFAULT_CATEGORIES if one_ocr_edit(badge_text, slot, shared=2)]
+            if len(badge_matches) == 1:
+                corrected_category = badge_matches[0]
         category = category or corrected_category
         if name == '折' and category == '青铜觥':
             name = '折觥'
         known_category = NAME_CATEGORIES.get(name) or (category_for_name(name) if category_for_name else '')
-        category_conflict = bool(category and known_category and category != known_category)
+        name_candidates = () if known_category else catalog_name_matches(name)
+        candidate_categories = {NAME_CATEGORIES[candidate] for candidate in name_candidates}
+        if len(candidate_categories) == 1:
+            known_category = next(iter(candidate_categories))
+        category_conflict = bool(category and (
+            (known_category and category != known_category)
+            or (candidate_categories and category not in candidate_categories)))
+        if len(name_candidates) == 1 and not category_conflict:
+            name = name_candidates[0]
         category = '' if category_conflict else category or known_category or ''
         after=[l for l in column if l.top>header.bottom and l.text in ('替换藏品','卸下','穿戴','普通','精良','可获得','回收','展示藏品对比','显示藏品对比','藏品对比')]
         stop=min([l.top for l in after]+[header.y+max(330,header.height*22)])
@@ -162,9 +175,15 @@ def parse(lines:list[Line],category_for_name=None):
         stats=[];warnings=[];scores=[qline.confidence] if qline else [header.confidence];unpaired=[];used=set()
         if category_conflict:
             warnings.append('擺放類別與名稱對照不一致，請在核對頁選擇正確類別。')
-        elif corrected_category:
+        elif name_candidates and name != original_name:
+            warnings.append(f'依部分名稱對照：{original_name} → {name}（{category}），請核對。')
+        elif len(name_candidates) > 1:
+            candidates_text = '、'.join(name_candidates)
+            warnings.append(f'名稱對應多筆藏品：{candidates_text}，請核對。')
+        if corrected_category and not category_conflict:
             warnings.append(f'類別字樣可能誤讀：{badge_text} → {corrected_category}，請核對。')
-        if name!=original_name:warnings.append('名稱字樣依內建對照補正，請核對：'+original_name+' → '+name)
+        if name != original_name and not name_candidates:
+            warnings.append('名稱字樣依內建對照補正，請核對：'+original_name+' → '+name)
         for vl,token,inline in values:
             options=[(distance(vl.y,g),j,g) for j,g in enumerate(groups) if j not in used]
             options.sort(key=lambda entry:(entry[0],abs(vl.y-sum(l.y for l in entry[2])/len(entry[2]))))
@@ -198,6 +217,9 @@ def parse(lines:list[Line],category_for_name=None):
         diagnostics['columns'].append({'column':idx+1,'numeric_rows':len(values),'paired_attributes':len(stats),'unpaired_values':unpaired,'missing_category':not bool(category),'missing_quality':not bool(quality),'unpaired_labels':missing_labels,'unreadable_numbers':[l.text for l in bad_numbers]})
         if badge_text:diagnostics['columns'][-1]['raw_category_badge']=badge_text
         if category_conflict:diagnostics['columns'][-1]['category_conflict']=True
+        if name_candidates:diagnostics['columns'][-1]['name_candidates']=list(name_candidates)
+        if category and (corrected_category or name_candidates or name != original_name):
+            diagnostics['columns'][-1]['inferred_category']=True
         if not stats:
             messages.append('第 '+str(idx+1)+' 欄讀到 '+str(len(values))+' 個數值，但沒有完整屬性名稱；請確認未被其他視窗遮擋。')
             if not (power and (name or category)):continue
@@ -208,10 +230,15 @@ def parse(lines:list[Line],category_for_name=None):
         categories={i.category for i in items if i.category}
         if len(categories)==1 and not any(c.get('category_conflict') for c in diagnostics['columns']):
             category=next(iter(categories))
+            inferred_slot = any(c.get('inferred_category') for c in diagnostics['columns'])
             for item,column in zip(items,diagnostics['columns']):
                 if not item.category:
+                    if any(NAME_CATEGORIES[n] != category for n in column.get('name_candidates', [])):
+                        continue
                     item.category=category
                     item.warnings=[w for w in item.warnings if w!='擺放類別未讀到，請在核對頁選擇']
+                    if inferred_slot:
+                        item.warnings.append('類別沿用另一側的辨識建議，請核對。')
                     column['missing_category']=False;column['category_source']='same_replacement_slot'
         elif len(categories)>1:
             for item in items:item.warnings.append('替換兩側類別不一致，請核對欄位類別。')
