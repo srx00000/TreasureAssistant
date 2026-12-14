@@ -85,7 +85,59 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(item.name,good);self.assertEqual(item.category,NAME_CATEGORIES[good]);self.assertTrue(any('對照補正' in w for w in item.warnings))
     def test_name_match_repairs_unrecognized_badge_but_not_valid_conflict(self):
         self.assertEqual(parse(detail('龙纹兄',badge='青钢能')).items[0].category,'青铜觥')
-        self.assertEqual(parse(detail('何尊',badge='偶人')).items[0].category,'偶人')
+        conflicting = parse(detail('何尊',badge='偶人')).items[0]
+        self.assertEqual(conflicting.category, '')
+        self.assertTrue(any('不一致' in w for w in conflicting.warnings))
+    def test_unknown_badge_and_complete_stats_still_require_category_review(self):
+        scan = parse(detail('测试器物',badge='乱码类别'))
+        item = scan.items[0]
+        self.assertTrue(item.complete)
+        self.assertEqual(item.category, '')
+        self.assertEqual(scan.diagnostics['columns'][0]['raw_category_badge'], '乱码类别')
+        kind, _ = self.store.observe(item, confirmed=True, raw_text=scan.text)
+        self.assertEqual(kind, 'draft')
+        with self.assertRaisesRegex(ValueError, '擺放類別尚未核對'):
+            self.store.confirm_visible(self.store.drafts()[0])
+        self.assertNotIn('乱码类别', self.store.categories())
+    def test_known_badge_misread_suggests_real_category_with_warning(self):
+        for badge, name, slot in [('青钢能','折','青铜觥'), ('青铜篮','父丁铜簋','青铜簋')]:
+            item = parse(detail(name, badge=badge)).items[0]
+            self.assertEqual(item.category, slot)
+            self.assertTrue(any('類別字樣可能誤讀' in w for w in item.warnings))
+        self.assertEqual(parse(detail('折', badge='青铜能')).items[0].name, '折觥')
+    def test_legacy_bad_category_is_hidden_and_edit_can_reuse_original_id(self):
+        old = Item('青铜觥','折','精良','100001',[Stat('兵营训练容量','2',''), Stat('步兵生命值','3')],quantity=3)
+        item_id, _ = self.store.save(old, confirmed=True)
+        old.category = '青铜能'
+        with self.store.conn:
+            self.store.conn.execute('UPDATE items SET category=?, fingerprint=? WHERE id=?',
+                                    (old.category, old.fingerprint(), item_id))
+            self.store.conn.execute('INSERT INTO categories VALUES(?)', (old.category,))
+        self.assertNotIn(old.category, self.store.category_choices())
+        self.assertFalse(self.store.items()[0].confirmed)
+        self.assertEqual(self.store.items(True), [])
+        self.assertEqual(self.store.items()[0].quantity, 3)
+        corrected = Item('青铜觥','折觥','精良','100001',old.stats,source='detail')
+        self.assertEqual(self.store.observe(corrected,confirmed=True), ('item',item_id))
+        self.assertTrue(corrected.observation_note)
+        self.assertFalse(self.store.items()[0].confirmed)
+        corrected.quantity = self.store.items()[0].quantity
+        self.store.save(corrected, confirmed=True, update_id=item_id)
+        [record] = self.store.items(True)
+        self.assertEqual((record.id,record.category,record.quantity),(item_id,'青铜觥',3))
+    def test_custom_category_requires_editor_before_ocr_can_learn_it(self):
+        item = Item('测试自订类','测试品','稀有','100001',[Stat('木材产量','4')],source='detail')
+        kind, did = self.store.observe(item, confirmed=True)
+        self.assertEqual(kind, 'draft')
+        with self.assertRaisesRegex(ValueError, '擺放類別尚未核對'):
+            self.store.confirm_visible(self.store.drafts()[0])
+        item.source = 'reviewed'
+        item_id = self.store.resolve_draft(did, item)
+        self.assertEqual(self.store.inferred_category(item.name), item.category)
+        self.assertIn(item.category, self.store.category_choices())
+        item.source = 'detail'
+        self.assertEqual(self.store.observe(item, confirmed=True), ('item',item_id))
+        self.assertEqual(self.store.inferred_category(item.name), item.category)
     def test_ascii_power_icon_does_not_join_separate_name(self):
         lines=detail('何尊');lines=[l for l in lines if l.text!='稀有何尊']
         lines.extend([line('稀有',90,100,50),line('何尊',180,100),line('M',140,125,15)])

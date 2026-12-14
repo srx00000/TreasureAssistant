@@ -1,4 +1,10 @@
-# Validation — v0.6.2
+# Validation — v0.6.3
+
+## v0.6.3 verification
+
+- 156 unit and regression tests passed. Category regressions cover a complete scan with an unknown badge, recognized badge corrections, conflicting sources, suppression of known legacy mistakes, correction with the original item ID and quantity, and manually verified custom categories.
+- Actual RapidOCR on the reported screenshot reproduced a misread category badge and clipped name. Both a game-panel crop and the smaller detail crop produced the correct category and name with a review warning and two parsed attributes.
+- Existing records under explicitly recognized misread categories are withheld from recommendations until corrected. No database schema or dependency changes.
 
 ## v0.6.2 verification
 

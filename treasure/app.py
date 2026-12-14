@@ -11,13 +11,13 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from decimal import Decimal
 from difflib import SequenceMatcher
-from .core import Store, Advisor, Item, Stat, norm, traditional, fmt, CATEGORY_GROUPS, category_group
+from .core import Store, Advisor, Item, Stat, norm, traditional, fmt, CATEGORY_GROUPS, CATEGORY_BADGE_READINGS, category_group
 from .ocr import Engine, parse, preferred_preview
 from .widgets import StatRows
 from .capture import overlaps, safe_position, request_frame, modal_blocks_capture
 
 APP_ROOT=Path(__file__).resolve().parent.parent
-VERSION='0.6.2'
+VERSION='0.6.3'
 STATES={'keep':'建議保留','tie':'並列備選','candidate':'可回收候選','review':'待核對','multi':'多用途保留'}
 ROW_STATES={'unique':'本欄位最高／唯一','tie':'並列最高','lower':'已有較高值','unknown':'比較規則待核對'}
 
@@ -329,6 +329,8 @@ class App:
         for row in self.advisor.compare(compare_item):
             rid=self.compare_tree.insert('','end',values=(self.t(row.stat.name),fmt(row.stat.value,row.stat.unit),fmt(row.best_other,row.stat.unit) if row.best_other is not None else '—'),tags=(row.state,));self.comparison_rows[rid]=row
         if item.observation_note:self.scan_notice.set(self.t(item.observation_note))
+        elif compare_item.category in CATEGORY_BADGE_READINGS:
+            self.scan_notice.set(self.t('原類別是已知誤讀，請用「編輯／補正」核對建議類別。'))
         elif compare_item.confirmed:self.scan_notice.set(self.t('本件已確認；可繼續辨識其他藏品。'))
         elif item.warnings:self.scan_notice.set(self.convert(item.warnings[0])+self.t('；可用編輯／補正處理。'))
         else:self.scan_notice.set(self.t('對照完整屬性後可按「確認本件」。'))
@@ -363,6 +365,9 @@ class App:
     def edit_current(self):
         if self.current is None:raise ValueError(self.t('目前沒有可核對藏品；可到持有庫手動新增。'))
         item=self.draft_map.get(self.current.draft_id,self.current) if self.current.draft_id is not None else self.current
+        original = self.item_map.get(item.id)
+        if original and original.category in CATEGORY_BADGE_READINGS:
+            item = original
         self.show_editor(item)
     def reuse_existing(self):
         if self.editor_open:raise ValueError(self.t('請先關閉編輯視窗。'))
@@ -375,6 +380,9 @@ class App:
     def confirm_current(self):
         if self.editor_open:raise ValueError(self.t('請先完成並關閉編輯視窗。'))
         if self.current is None:raise ValueError(self.t('目前沒有可確認的藏品；請先擷取藏品詳情。'))
+        original = self.item_map.get(self.current.id)
+        if original and original.category in CATEGORY_BADGE_READINGS:
+            raise ValueError(self.t('舊紀錄的擺放類別曾誤讀，請用「編輯／補正」更新原紀錄。'))
         item_id=self.store.confirm_visible(self.current)
         self.refresh();self.open_item(self.item_map[item_id])
         self.status.set(self.t('已確認並保存 ')+self.t(self.item_map[item_id].label())+self.t('；持續辨識未中斷。' if self.monitoring else '。'))
@@ -397,13 +405,16 @@ class App:
         win=self.own(tk.Toplevel(self.root));self.editor_window=win;win.title(self.t('核對藏品資料'));win.geometry('560x710');win.minsize(520,660);win.geometry(f'+{max(0,self.root.winfo_x()+20)}+{max(0,self.root.winfo_y()+20)}');win.protocol('WM_DELETE_WINDOW',self.close_editor)
         body=ttk.Frame(win,padding=12);body.pack(fill='both',expand=True)
         all_warnings=list(dict.fromkeys(item.warnings))
+        suggested_category = CATEGORY_BADGE_READINGS.get(item.category, item.category)
+        if suggested_category != item.category:
+            all_warnings.insert(0, f'原類別為「{item.category}」，請核對建議類別「{suggested_category}」。')
         warnings='\n'.join(all_warnings[:2])+((self.t('\n另有 ')+str(len(all_warnings)-2)+self.t(' 項原因，可在診斷頁查看。')) if len(all_warnings)>2 else '') or self.t('核對類別、全部屬性及單位；名稱、品質、戰力可留空。')
         self.wrapped(body,text=warnings).pack(fill='x',pady=(0,8))
         self.fields={}
         row=ttk.Frame(body);row.pack(fill='x')
         for key,label,width in [('category','擺放類別',16),('quantity','件數',5)]:
-            ttk.Label(row,text=self.t(label)).pack(side='left',padx=(0,6));v=tk.StringVar(value=self.t(item.category) if key=='category' else str(item.quantity));self.fields[key]=v
-            widget=ttk.Combobox(row,textvariable=v,values=[self.t(c) for c in self.store.categories()],width=width) if key=='category' else ttk.Entry(row,textvariable=v,width=width)
+            ttk.Label(row,text=self.t(label)).pack(side='left',padx=(0,6));v=tk.StringVar(value=self.t(suggested_category) if key=='category' else str(item.quantity));self.fields[key]=v
+            widget=ttk.Combobox(row,textvariable=v,values=[self.t(c) for c in self.store.category_choices()],width=width) if key=='category' else ttk.Entry(row,textvariable=v,width=width)
             widget.pack(side='left',padx=(0,10))
         self.equipped=tk.BooleanVar(value=item.equipped);ttk.Checkbutton(body,text=self.t('目前生效中'),variable=self.equipped).pack(anchor='w',pady=5)
         self.stat_rows=StatRows(body,item.stats,self.t,self.guard);self.stat_rows.pack(fill='both',expand=True,pady=5)
@@ -411,7 +422,8 @@ class App:
         meta=ttk.LabelFrame(body,text=self.t('名稱與品階（未顯示可留空）'),padding=6);meta.pack(fill='x',pady=5)
         for rownum,key in enumerate(('name','quality','level','power')):
             label={'name':'藏品名稱','quality':'品階／品質','level':'等級','power':'戰力'}[key];ttk.Label(meta,text=self.t(label)).grid(row=rownum,column=0,sticky='w',padx=(0,8))
-            v=tk.StringVar(value=self.t(getattr(item,key)));self.fields[key]=v
+            value = '折觥' if key == 'name' and item.name == '折' and suggested_category == '青铜觥' else getattr(item,key)
+            v=tk.StringVar(value=self.t(value));self.fields[key]=v
             widget=ttk.Combobox(meta,textvariable=v,values=[self.t(q) for q in ('普通','精良','稀有','史诗','传奇')]) if key=='quality' else ttk.Entry(meta,textvariable=v)
             widget.grid(row=rownum,column=1,sticky='ew',pady=2)
         meta.columnconfigure(1,weight=1)
@@ -438,6 +450,7 @@ class App:
             did=self.store.stage(item,raw,update_id=self.edit_draft_id)
             self.finish_editor(draft_id=did);self.status.set(self.t('已保存待核對草稿 ')+self.t(self.draft_map[did].label()));return
         if not item.category or not item.stats:raise ValueError(self.t('需要擺放類別與至少一項完整屬性'))
+        item.source = 'reviewed'
         for stat in item.stats:
             if self.definitions.get((stat.name,stat.unit),0)==0:self.store.define(stat.name,stat.unit,1)
         if self.edit_draft_id is not None:item_id=self.store.resolve_draft(self.edit_draft_id,item,True)

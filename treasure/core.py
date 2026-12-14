@@ -25,6 +25,12 @@ CATEGORY_GROUPS = {
     '祭祀礼乐':['青铜觥','青铜尊','青铜壶','博山炉','青铜簋','青铜鼎'],
 }
 DEFAULT_CATEGORIES = [c for group in CATEGORY_GROUPS.values() for c in group]
+CATEGORY_BADGE_READINGS = {
+    '青铜能': '青铜觥',
+    '青钢能': '青铜觥',
+    '青铜篮': '青铜簋',
+}
+MANUALLY_VERIFIED_SOURCES = {'manual', 'manual-draft', 'reviewed'}
 
 def category_group(category):
     return next((group for group,categories in CATEGORY_GROUPS.items() if norm(category) in categories),'自订')
@@ -33,11 +39,11 @@ NAME_CATEGORIES = {
     '青铜兽面面具':'面具','鎏金镶绿松石龙首带钩':'松石',
     '镀金镶绿松石龙首带钩':'松石','鹰形金冠饰':'金器',
     '卧羊首金柄钥':'金器','卧羊首金琴钥':'金器',
-    '龙纹兕觥':'青铜觥',
+    '龙纹兕觥':'青铜觥','折觥':'青铜觥',
     '妇好青铜鸮尊':'青铜尊','何尊':'青铜尊','四羊方尊':'青铜尊',
     '颂壶':'青铜壶','曾中游父方壶':'青铜壶','曾仲游父方壶':'青铜壶',
     '错金银立鸟几何纹铜壶':'青铜壶','和田玉博山炉':'博山炉',
-    '利簋':'青铜簋','伯旅父簋':'青铜簋','大禾方鼎':'青铜鼎','杜岭方鼎':'青铜鼎',
+    '利簋':'青铜簋','伯旅父簋':'青铜簋','父丁铜簋':'青铜簋','大禾方鼎':'青铜鼎','杜岭方鼎':'青铜鼎',
 }
 # Observed low-resolution glyph readings; never fuzzy-match arbitrary item names.
 NAME_READINGS = {
@@ -140,7 +146,18 @@ class Store:
         return json.loads(row[0]) if row else default
     def setting(self,key,value):
         with self.conn:self.conn.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',(key,json.dumps(value,ensure_ascii=False)))
-    def categories(self):return [r[0] for r in self.conn.execute('SELECT name FROM categories ORDER BY rowid')]
+    def categories(self):
+        return [name for name, in self.conn.execute('SELECT name FROM categories ORDER BY rowid')
+                if name not in CATEGORY_BADGE_READINGS]
+    def category_choices(self):
+        return [category for category in self.categories() if self.verified_category(category)]
+    def verified_category(self, category):
+        if category in DEFAULT_CATEGORIES:
+            return True
+        if not category or category in CATEGORY_BADGE_READINGS:
+            return False
+        return any(source in MANUALLY_VERIFIED_SOURCES for source, in self.conn.execute(
+            'SELECT source FROM items WHERE category=? AND confirmed=1', (category,)))
     def definitions(self):return {(n,u):d for n,u,d in self.conn.execute('SELECT name,unit,direction FROM attributes ORDER BY name')}
     def catalog_definitions(self):
         definitions=self.definitions()
@@ -149,7 +166,9 @@ class Store:
         learned={}
         for item in self.items(True):
             if item.name:learned.setdefault(item.name,set()).add(item.category)
-        return {n:next(iter(categories)) for n,categories in learned.items() if len(categories)==1}|dict(self.conn.execute('SELECT name,category FROM collection_names'))
+        trusted = {name: next(iter(categories)) for name, categories in learned.items() if len(categories) == 1}
+        return {name: category for name, category in trusted.items() if self.verified_category(category)} | dict(
+            self.conn.execute('SELECT name,category FROM collection_names'))
     def define(self,name,unit,direction):
         if direction not in (-1,0,1):raise ValueError('Invalid direction')
         with self.conn:self.conn.execute('INSERT OR REPLACE INTO attributes VALUES(?,?,?)',(norm(name),unit,direction))
@@ -161,6 +180,8 @@ class Store:
     def _save(self,item:Item,confirmed=False,update_id=None,quantity=None):
         item.category=norm(item.category); item.name=norm(item.name); item.quality=norm(item.quality);item.level=norm(item.level)
         if not item.category or not item.stats:raise ValueError('category and attributes required')
+        if item.category in CATEGORY_BADGE_READINGS:
+            raise ValueError('此擺放類別是已知誤讀，請選擇「'+CATEGORY_BADGE_READINGS[item.category]+'」。')
         if confirmed and not item.complete:raise ValueError('incomplete attributes must be reviewed before confirmation')
         if len({(s.name,s.unit) for s in item.stats}) != len(item.stats): raise ValueError('duplicate attributes')
         count=item.quantity if quantity is None else int(quantity)
@@ -178,7 +199,7 @@ class Store:
         elif existing:
             item_id=existing[0]
             # Reobserving never increments quantities and never downgrades a reviewed record.
-            self.conn.execute('UPDATE items SET last_seen=?,source=? WHERE id=?',(now,item.source,item_id))
+            self.conn.execute('UPDATE items SET last_seen=? WHERE id=?',(now,item_id))
             if confirmed:
                 self.conn.execute('UPDATE items SET confirmed=1 WHERE id=?',(item_id,))
                 if item.equipped:
@@ -199,7 +220,10 @@ class Store:
         attrs={}
         for item_id,n,v,u,raw in self.conn.execute('SELECT item_id,name,value,unit,raw FROM stats ORDER BY rowid'):
             attrs.setdefault(item_id,[]).append(Stat(n,v,u,raw=raw))
-        return [Item(c,n,q,p,attrs.get(i,[]),equipped=bool(e),source=so,id=i,confirmed=bool(co),quantity=qt,level=level) for i,c,n,q,p,e,co,qt,so,level in rows]
+        return [Item(c,n,q,p,attrs.get(i,[]),equipped=bool(e),source=so,id=i,
+                     confirmed=bool(co) and c not in CATEGORY_BADGE_READINGS,quantity=qt,level=level)
+                for i,c,n,q,p,e,co,qt,so,level in rows
+                if not confirmed_only or c not in CATEGORY_BADGE_READINGS]
     def delete(self,counts:dict[int,int]):
         # Called only after explicit confirmation of completed recycling.
         with self.conn:
@@ -287,7 +311,21 @@ class Store:
             if update_id is not None and update_id!=did:self.conn.execute('DELETE FROM drafts WHERE id=?',(update_id,))
         return did
     def observe(self,item,confirmed=False,raw_text=''):
-        existing=next((i for i in self.items() if i.fingerprint()==item.fingerprint()),None)
+        if not self.verified_category(item.category):
+            return 'draft',self.stage(item,raw_text)
+        items = self.items()
+        fingerprint = item.fingerprint()
+        existing = next((record for record in items if record.fingerprint() == fingerprint), None)
+        if existing is None and item.name and item.power and item.stats:
+            legacy_matches = [
+                record for record in items
+                if CATEGORY_BADGE_READINGS.get(record.category) == item.category
+                and (record.name == item.name or (record.name == '折' and item.name == '折觥'))
+                and replace(record, category=item.category).fingerprint() == fingerprint
+            ]
+            if len(legacy_matches) == 1:
+                item.observation_note = '找到類別曾誤讀的舊紀錄，請用「編輯／補正」更新原本那一筆。'
+                return 'item', legacy_matches[0].id
         if existing is None and item.source!='manual-draft':
             alias=self.conn.execute('SELECT item_id,item_fingerprint FROM observation_aliases WHERE fingerprint=?',(item.fingerprint(),)).fetchone()
             target=next((i for i in self.items(True) if alias and i.id==alias[0] and i.fingerprint()==alias[1]),None)
@@ -386,7 +424,7 @@ class Store:
         draft=next((d for d in self.drafts() if d.draft_id==draft_id),None)
         if draft is None:raise ValueError('draft no longer exists')
         existing=next((i for i in self.items() if i.fingerprint()==item.fingerprint()),None)
-        if existing is not None and item.id is None and item.source in ('capture','detail','compare','recycle','import'):item.quantity=existing.quantity
+        if existing is not None and item.id is None and draft.source in ('capture','detail','compare','recycle','import'):item.quantity=existing.quantity
         # save() and draft removal share one transaction; a failed edit preserves the draft.
         with self.conn:
             item_id,_=self._save(item,confirmed=confirmed,update_id=item.id if item.id is not None else existing.id if existing else None)
@@ -398,7 +436,9 @@ class Store:
         """Explicitly accept the displayed snapshot without changing a live OCR object."""
         reviewed=replace(item,stats=list(item.stats),warnings=[],complete=True,confirmed=True,draft_id=None)
         if item.suspected_id is not None:raise ValueError('疑似重複資料，請先比對並選擇沿用既有，或在編輯中補正。')
-        if not reviewed.category or not reviewed.stats:raise ValueError('需要擺放類別與至少一項完整屬性；請用編輯／補正。')
+        if not self.verified_category(reviewed.category):
+            raise ValueError('擺放類別尚未核對；請用「編輯／補正」選擇正確類別。')
+        if not reviewed.stats:raise ValueError('缺少完整屬性；請用「編輯／補正」補齊。')
         if len({(s.name,s.unit) for s in reviewed.stats})!=len(reviewed.stats):raise ValueError('屬性重複，請先編輯／補正。')
         existing=next((i for i in self.items() if i.fingerprint()==reviewed.fingerprint()),None)
         draft=next((d for d in self.drafts() if d.draft_id==item.draft_id),None) if item.draft_id is not None else None

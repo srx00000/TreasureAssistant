@@ -3,7 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import re
 from statistics import median
-from .core import Item, Stat, norm, DEFAULT_CATEGORIES, NAME_CATEGORIES, NAME_READINGS, category_group
+from .core import (
+    Item, Stat, norm, DEFAULT_CATEGORIES, NAME_CATEGORIES, NAME_READINGS, CATEGORY_BADGE_READINGS, category_group,
+)
 
 @dataclass
 class Line:
@@ -114,11 +116,18 @@ def parse(lines:list[Line],category_for_name=None):
         category=''
         badges=[l for l in above if l.text in DEFAULT_CATEGORIES and header.y-l.y<160]
         if badges:category=min(badges,key=lambda l:abs(l.y-name_y)).text
-        if not category and qline:
+        badge_text = ''
+        if not category and qline and mode == 'detail':
             possible=[l for l in above if 1<=len(l.text)<=8 and 8<qline.y-l.y<45 and l.text not in ignored and not re.search(r'\d',l.text)]
-            if len(possible)==1 and mode=='detail':category=possible[0].text
-        known_category=(category_for_name(name) if category_for_name else '') or NAME_CATEGORIES.get(name,'')
-        if not category or (name in NAME_CATEGORIES and category not in DEFAULT_CATEGORIES):category=known_category
+            if len(possible) == 1:
+                badge_text = possible[0].text
+        corrected_category = CATEGORY_BADGE_READINGS.get(badge_text, '')
+        category = category or corrected_category
+        if name == '折' and category == '青铜觥':
+            name = '折觥'
+        known_category = NAME_CATEGORIES.get(name) or (category_for_name(name) if category_for_name else '')
+        category_conflict = bool(category and known_category and category != known_category)
+        category = '' if category_conflict else category or known_category or ''
         after=[l for l in column if l.top>header.bottom and l.text in ('替换藏品','卸下','穿戴','普通','精良','可获得','回收','展示藏品对比','显示藏品对比','藏品对比')]
         stop=min([l.top for l in after]+[header.y+max(330,header.height*22)])
         body=[l for l in column if header.bottom<l.y<stop]
@@ -151,6 +160,10 @@ def parse(lines:list[Line],category_for_name=None):
             top=min(l.top for l in group);bottom=max(l.bottom for l in group)
             return max(top-y,y-bottom,0)
         stats=[];warnings=[];scores=[qline.confidence] if qline else [header.confidence];unpaired=[];used=set()
+        if category_conflict:
+            warnings.append('擺放類別與名稱對照不一致，請在核對頁選擇正確類別。')
+        elif corrected_category:
+            warnings.append(f'類別字樣可能誤讀：{badge_text} → {corrected_category}，請核對。')
         if name!=original_name:warnings.append('名稱字樣依內建對照補正，請核對：'+original_name+' → '+name)
         for vl,token,inline in values:
             options=[(distance(vl.y,g),j,g) for j,g in enumerate(groups) if j not in used]
@@ -183,6 +196,8 @@ def parse(lines:list[Line],category_for_name=None):
         if len({(s.name,s.unit) for s in stats})!=len(stats):warnings.append('存在重複屬性')
         if min(scores)<.90:warnings.append('部分文字不清楚，請核對')
         diagnostics['columns'].append({'column':idx+1,'numeric_rows':len(values),'paired_attributes':len(stats),'unpaired_values':unpaired,'missing_category':not bool(category),'missing_quality':not bool(quality),'unpaired_labels':missing_labels,'unreadable_numbers':[l.text for l in bad_numbers]})
+        if badge_text:diagnostics['columns'][-1]['raw_category_badge']=badge_text
+        if category_conflict:diagnostics['columns'][-1]['category_conflict']=True
         if not stats:
             messages.append('第 '+str(idx+1)+' 欄讀到 '+str(len(values))+' 個數值，但沒有完整屬性名稱；請確認未被其他視窗遮擋。')
             if not (power and (name or category)):continue
@@ -191,7 +206,7 @@ def parse(lines:list[Line],category_for_name=None):
         items.append(Item(category,name,quality,power,stats,equipped,min(scores),warnings,mode,complete=complete,level=level,screen_side=('left' if idx==0 else 'right') if mode=='compare' else ''))
     if mode=='compare' and any(l.text=='替换藏品' for l in lines) and len(items)==2:
         categories={i.category for i in items if i.category}
-        if len(categories)==1:
+        if len(categories)==1 and not any(c.get('category_conflict') for c in diagnostics['columns']):
             category=next(iter(categories))
             for item,column in zip(items,diagnostics['columns']):
                 if not item.category:
