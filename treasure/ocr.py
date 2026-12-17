@@ -5,7 +5,7 @@ import re
 from statistics import median
 from .core import (
     Item, Stat, norm, DEFAULT_CATEGORIES, NAME_CATEGORIES, NAME_READINGS, CATEGORY_BADGE_READINGS, category_group,
-    catalog_name_matches, one_ocr_edit,
+    catalog_name_matches, one_ocr_edit, ATTRIBUTE_CATALOG,
 )
 
 @dataclass
@@ -65,7 +65,68 @@ def attribute_headers(lines):
         if identity and value:headers.append(line)
     return headers
 
-def parse(lines:list[Line],category_for_name=None):
+def appraisal_layout(lines):
+    """Require the full result panel, using its score label and footer as anchors."""
+    def only(candidates):
+        return candidates[0] if len(candidates)==1 else None
+    header=only([l for l in lines if l.text=='属性'])
+    score=only([l for l in lines if l.text=='鉴定评分'])
+    footer=only([l for l in lines if l.text=='对比替换'])
+    if not (header and score and footer and score.y<header.y<footer.y):
+        return None
+    span=header.y-score.y
+    if abs(header.x-score.x)>.4*span or not .55*span<footer.y-header.y<2*span:
+        return None
+    # The numeric score is below the score label. Power is far above it, under the title.
+    power=only([l for l in lines if 1.05*span<score.y-l.y<2.2*span
+                and abs(l.x-header.x)<span*.5 and re.fullmatch(r'[^0-9]{0,2}[0-9]{4,12}',l.text)])
+    if not power:return None
+    names=[l for l in lines if 0<power.y-l.y<.7*span and abs(l.x-header.x)<span*.6
+           and re.fullmatch(r'[一-鿿]{1,24}',l.text)]
+    if not names:return None
+    return header,sorted(names,key=lambda l:(l.y,l.x)),power,footer
+
+
+def appraisal_quality(image,header,power):
+    """Sample both sides of the title area, clear of the item, score and buttons."""
+    if image is None:return ''
+    from colorsys import rgb_to_hsv
+    span=header.y-power.y
+    colors=[]
+    for dx in (-.38,.38):
+        for dy in (-.08,.05,.16):
+            x,y=round(header.x+span*dx),round(power.y+span*dy)
+            if not (0<=x<image.width and 0<=y<image.height):return ''
+            pixel=image.getpixel((x,y))
+            if not isinstance(pixel,tuple) or len(pixel)<3:return ''
+            r,g,b=pixel[:3]
+            h,s,v=rgb_to_hsv(r/255,g/255,b/255)
+            if s<.35 or v<.3:continue
+            hue=h*360
+            for lo,hi,q in [(95,165,'精良'),(194,235,'稀有'),(255,305,'史诗'),(15,48,'传奇')]:
+                if lo<=hue<=hi:colors.append(q)
+    return colors[0] if len(colors)>=5 and len(set(colors))==1 else ''
+
+
+def monitor_thumbnail(image):
+    """Mask the animated model only for a portrait panel with a coloured result screen."""
+    rgb=image.resize((96,128)).convert('RGB')
+    gray=rgb.convert('L')
+    if .49<=image.width/image.height<=.64:
+        # The gold attribute bar and the two blue buttons distinguish the result panel.
+        def gold(x,y):
+            r,g,b=rgb.getpixel((x,y))
+            return r>150 and r>g>b+40
+        def blue(x,y):
+            r,g,b=rgb.getpixel((x,y))
+            return b>g>r+45 and b>140
+        if (any(gold(25,y) and gold(70,y) for y in range(82,90))
+                and any(blue(21,y) and blue(55,y) for y in range(110,119))):
+            gray.paste(0,(0,33,96,81))
+    return gray
+
+
+def parse(lines:list[Line],category_for_name=None,*,image=None):
     text='\n'.join(l.text for l in lines)
     # High-specificity app labels detect self-capture before any gear is staged.
     markers=('选取游戏区域','只在自己的藏品详情','重复辨识一致后','本次辨识结果',
@@ -76,7 +137,11 @@ def parse(lines:list[Line],category_for_name=None):
     if len(hits)>=2 or '自己的藏品详情/替换/回收' in check_text:
         return Scan('blocked',[],['偵測到助手介面遮擋；請重新擷取，不會寫入持有庫。'],text,{'self_capture_markers':hits})
     headers=attribute_headers(lines)
+    appraisal=None if headers else appraisal_layout(lines)
+    if appraisal:headers=[appraisal[0]]
     if not headers:
+        if '鉴定评分' in text or '对比替换' in text:
+            return Scan('none',[],['鑑定畫面不完整，請框入名稱、戰力、鑑定評分、屬性和下方按鈕。'],text)
         categories=sorted({l.text for l in lines if l.text in DEFAULT_CATEGORIES})
         if len(categories)>=2:
             return Scan('overview',[],['已識別藏品總覽欄位；請打開單件詳情或替換畫面以收錄完整屬性。'],text,{'categories':categories,'groups':sorted({category_group(c) for c in categories})})
@@ -89,31 +154,39 @@ def parse(lines:list[Line],category_for_name=None):
         if len(group)>len(best):best=group
     headers=sorted(best,key=lambda l:l.x)[:2]
     recycle_title=any(l.text=='藏品回收' and l.bottom<headers[0].top and headers[0].y-l.y<max(400,headers[0].height*30) for l in lines)
-    mode='compare' if len(headers)==2 else 'recycle' if recycle_title else 'detail'
-    items=[];messages=[];diagnostics={'columns':[],'attribute_headers':[{'text':h.text,'recovered':h.text!='藏品属性'} for h in headers]}
+    mode='appraisal' if appraisal else 'compare' if len(headers)==2 else 'recycle' if recycle_title else 'detail'
+    items=[];messages=[];diagnostics={'columns':[],'attribute_headers':[{'text':h.text,'recovered':h.text not in ('藏品属性','属性')} for h in headers]}
     mids=[(headers[0].x+headers[1].x)/2] if len(headers)==2 else []
     ignored={'查看','生效中','卸下','替换藏品','藏品回收','藏宝阁','藏品总战力','属性预览','精美饰物','祭祀礼乐'}
     for idx,header in enumerate(headers):
         column=[l for l in lines if not mids or (l.x<mids[0] if idx==0 else l.x>=mids[0])]
-        above=[l for l in column if l.bottom<header.top and header.y-l.y<max(240,header.height*16)]
-        quality_lines=[l for l in above if any(l.text.startswith(q) for q in QUALITIES)]
-        qline=min(quality_lines,key=lambda l:abs(l.y-(header.y-55))) if quality_lines else None
-        quality=next((q for q in QUALITIES if qline and qline.text.startswith(q)),'')
-        level_lines=[l for l in above if header.y-l.y<140 and re.fullmatch(r'(?:等级[:：]?|Lv\.?|LV\.?|lv\.?)[0-9]{1,4}',l.text)]
-        level=re.search(r'[0-9]+',level_lines[0].text).group() if len(level_lines)==1 else ''
-        name=qline.text[len(quality):] if qline else ''
-        if qline and not name:
-            peers=[l for l in above if abs(l.y-qline.y)<qline.height and l is not qline and l.text not in ignored
-                   and re.search(r'[\u4e00-\u9fff]',l.text) and not re.search(r'\d',l.text)]
-            name=''.join(l.text for l in sorted(peers,key=lambda l:(l.y,l.x)))
-        if not qline:
-            names=[l for l in above if 3<=len(l.text)<=30 and l.text not in ignored and l.text not in DEFAULT_CATEGORIES
-                   and re.search(r'[\u4e00-\u9fff]',l.text) and not re.search(r'\d',l.text) and header.y-l.y<130]
-            if names:name=min(names,key=lambda l:abs(l.y-(header.y-55))).text
+        if appraisal:
+            _,titles,power_line,footer=appraisal
+            name=''.join(l.text for l in titles)
+            quality=appraisal_quality(image,header,power_line)
+            power=re.sub(r'\D','',power_line.text)
+            level='';above=[];qline=None;name_y=titles[0].y
+            diagnostics['appraisal']={'raw_title':name,'quality_by_color':quality,'power_text':power_line.text}
+        else:
+            above=[l for l in column if l.bottom<header.top and header.y-l.y<max(240,header.height*16)]
+            quality_lines=[l for l in above if any(l.text.startswith(q) for q in QUALITIES)]
+            qline=min(quality_lines,key=lambda l:abs(l.y-(header.y-55))) if quality_lines else None
+            quality=next((q for q in QUALITIES if qline and qline.text.startswith(q)),'')
+            level_lines=[l for l in above if header.y-l.y<140 and re.fullmatch(r'(?:等级[:：]?|Lv\.?|LV\.?|lv\.?)[0-9]{1,4}',l.text)]
+            level=re.search(r'[0-9]+',level_lines[0].text).group() if len(level_lines)==1 else ''
+            name=qline.text[len(quality):] if qline else ''
+            if qline and not name:
+                peers=[l for l in above if abs(l.y-qline.y)<qline.height and l is not qline and l.text not in ignored
+                       and re.search(r'[\u4e00-\u9fff]',l.text) and not re.search(r'\d',l.text)]
+                name=''.join(l.text for l in sorted(peers,key=lambda l:(l.y,l.x)))
+            if not qline:
+                names=[l for l in above if 3<=len(l.text)<=30 and l.text not in ignored and l.text not in DEFAULT_CATEGORIES
+                       and re.search(r'[\u4e00-\u9fff]',l.text) and not re.search(r'\d',l.text) and header.y-l.y<130]
+                if names:name=min(names,key=lambda l:abs(l.y-(header.y-55))).text
+            name_y=qline.y if qline else header.y-60
+            power_lines=[l for l in above if l not in level_lines and re.fullmatch(r'[^\d]{0,2}\d{4,12}',l.text) and l.y>name_y]
+            power=re.sub(r'\D','',min(power_lines,key=lambda l:abs(l.y-(header.y-25))).text) if power_lines else ''
         original_name=name;name=NAME_READINGS.get(name,name)
-        name_y=qline.y if qline else header.y-60
-        power_lines=[l for l in above if l not in level_lines and re.fullmatch(r'[^\d]{0,2}\d{4,12}',l.text) and l.y>name_y]
-        power=re.sub(r'\D','',min(power_lines,key=lambda l:abs(l.y-(header.y-25))).text) if power_lines else ''
         category=''
         badges=[l for l in above if l.text in DEFAULT_CATEGORIES and header.y-l.y<160]
         if badges:category=min(badges,key=lambda l:abs(l.y-name_y)).text
@@ -143,6 +216,7 @@ def parse(lines:list[Line],category_for_name=None):
         category = '' if category_conflict else category or known_category or ''
         after=[l for l in column if l.top>header.bottom and l.text in ('替换藏品','卸下','穿戴','普通','精良','可获得','回收','展示藏品对比','显示藏品对比','藏品对比')]
         stop=min([l.top for l in after]+[header.y+max(330,header.height*22)])
+        if appraisal:stop=footer.top
         body=[l for l in column if header.bottom<l.y<stop]
         values=[];bad_numbers=[]
         for l in body:
@@ -182,7 +256,16 @@ def parse(lines:list[Line],category_for_name=None):
             warnings.append(f'名稱對應多筆藏品：{candidates_text}，請核對。')
         if corrected_category and not category_conflict:
             warnings.append(f'類別字樣可能誤讀：{badge_text} → {corrected_category}，請核對。')
-        if name != original_name and not name_candidates:
+        # Known title glyphs are consistently dropped in the large stylised font.
+        trusted_alias=bool(appraisal and original_name in ('龙纹兄','龙纹兄能')
+                           and name=='龙纹兕觥' and category=='青铜觥')
+        if appraisal:
+            scores.extend([power_line.confidence,footer.confidence])
+            if not trusted_alias:scores.extend(l.confidence for l in titles)
+            elif min(l.confidence for l in titles)<.80:warnings.append('鑑定名稱不清楚，請核對。')
+            if not any(l.text=='继续' and abs(l.y-footer.y)<footer.height for l in lines):
+                warnings.append('鑑定按鈕不完整，請核對。')
+        if name != original_name and not name_candidates and not trusted_alias:
             warnings.append('名稱字樣依內建對照補正，請核對：'+original_name+' → '+name)
         for vl,token,inline in values:
             options=[(distance(vl.y,g),j,g) for j,g in enumerate(groups) if j not in used]
@@ -210,7 +293,11 @@ def parse(lines:list[Line],category_for_name=None):
         if not quality:warnings.append('品質未讀到；可核對屬性後手動保存')
         if not name:warnings.append('名稱未讀到（次要資訊，可留空）')
         if not power:warnings.append('戰力未讀到（次要資訊，可留空）')
+        if appraisal and any((s.name,s.unit) not in ATTRIBUTE_CATALOG for s in stats):
+            warnings.append('鑑定詞條或單位不在固定清單，請核對。')
         expected={'精良':2,'稀有':3,'史诗':4,'传奇':5}.get(quality)
+        if appraisal and quality and len(stats)!=expected:
+            warnings.append('鑑定底色與詞條數不符，請核對品質及完整屬性。')
         if expected is None or len(stats)!=expected:warnings.append('請核對屬性是否完整；已配對 '+str(len(stats))+' 項')
         if len({(s.name,s.unit) for s in stats})!=len(stats):warnings.append('存在重複屬性')
         if min(scores)<.90:warnings.append('部分文字不清楚，請核對')

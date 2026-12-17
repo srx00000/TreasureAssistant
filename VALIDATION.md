@@ -1,3 +1,7 @@
+# Validation — v0.6.5 preview
+
+169 tests passed on Linux. The supplied blue result card passed CPU OCR at original and 2× size. A temporary SQLite run staged a draft on the first read, then kept one confirmed record, quantity one, and no pending draft on repeated reads. Windows live capture and other actual result colours remain unverified.
+
 # Validation — v0.6.4
 
 ## v0.6.4 verification

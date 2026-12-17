@@ -41,7 +41,7 @@ NAME_CATEGORIES = {
     '卧羊首金柄钥':'金器','卧羊首金琴钥':'金器',
     '龙纹兕觥':'青铜觥','折觥':'青铜觥',
     '妇好青铜鸮尊':'青铜尊','何尊':'青铜尊','四羊方尊':'青铜尊',
-    '颂壶':'青铜壶','曾中游父方壶':'青铜壶','曾仲游父方壶':'青铜壶',
+    '颂壶':'青铜壶','曾中斿父方壶':'青铜壶','曾中游父方壶':'青铜壶','曾仲游父方壶':'青铜壶',
     '错金银立鸟几何纹铜壶':'青铜壶','和田玉博山炉':'博山炉',
     '利簋':'青铜簋','伯旅父簋':'青铜簋','父丁铜簋':'青铜簋','大禾方鼎':'青铜鼎','杜岭方鼎':'青铜鼎',
 }
@@ -294,7 +294,7 @@ class Store:
             if draft.category != item.category:
                 # Reuse an earlier OCR draft only when the new reading resolves its missing category.
                 if (not draft.category and draft.id is None
-                        and draft.source in ('capture','detail','compare','recycle','import')
+                        and draft.source in ('capture','detail','compare','recycle','appraisal','import')
                         and item.category in DEFAULT_CATEGORIES
                         and item.name in NAME_CATEGORIES and NAME_CATEGORIES[item.name] == item.category
                         and catalog_name_matches(draft.name) == (item.name,)
@@ -433,7 +433,7 @@ class Store:
     def organize_pending(self):
         changed=0
         for draft in self.drafts():
-            if draft.id is not None or draft.source not in ('capture','detail','compare','recycle'):continue
+            if draft.id is not None or draft.source not in ('capture','detail','compare','recycle','appraisal'):continue
             target,kind=self.related_record(draft)
             if target is None:continue
             draft.suspected_id=target.id
@@ -441,7 +441,7 @@ class Store:
             self.stage(draft,self.draft_text(draft.draft_id),update_id=draft.draft_id);changed+=1
         groups={}
         for draft in self.drafts():
-            if draft.suspected_id is not None and draft.id is None and draft.source in ('capture','detail','compare','recycle'):
+            if draft.suspected_id is not None and draft.id is None and draft.source in ('capture','detail','compare','recycle','appraisal'):
                 groups.setdefault(draft.suspected_id,[]).append(draft)
         for group in groups.values():
             if len(group)<2:continue
@@ -461,7 +461,7 @@ class Store:
         draft=next((d for d in self.drafts() if d.draft_id==draft_id),None)
         if draft is None:raise ValueError('draft no longer exists')
         existing=next((i for i in self.items() if i.fingerprint()==item.fingerprint()),None)
-        if existing is not None and item.id is None and draft.source in ('capture','detail','compare','recycle','import'):item.quantity=existing.quantity
+        if existing is not None and item.id is None and draft.source in ('capture','detail','compare','recycle','appraisal','import'):item.quantity=existing.quantity
         # save() and draft removal share one transaction; a failed edit preserves the draft.
         with self.conn:
             item_id,_=self._save(item,confirmed=confirmed,update_id=item.id if item.id is not None else existing.id if existing else None)
