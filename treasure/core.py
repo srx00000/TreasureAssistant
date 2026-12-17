@@ -9,6 +9,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from opencc import OpenCC
+from .lexicon import BADGES
 
 _SIM = OpenCC('t2s')
 _TRAD = OpenCC('s2twp')
@@ -45,6 +46,7 @@ NAME_CATEGORIES = {
     '错金银立鸟几何纹铜壶':'青铜壶','和田玉博山炉':'博山炉',
     '利簋':'青铜簋','伯旅父簋':'青铜簋','父丁铜簋':'青铜簋','大禾方鼎':'青铜鼎','杜岭方鼎':'青铜鼎',
 }
+CATEGORY_BADGE_READINGS.update(BADGES)
 # Observed low-resolution readings that fall outside the single-edit rule.
 NAME_READINGS = {
     '龙纹兄':'龙纹兕觥','龙纹兄能':'龙纹兕觥',
@@ -74,7 +76,7 @@ def catalog_name_matches(reading: str) -> tuple[str, ...]:
 
 SEED_ATTRS = [
     '木材采集速度','食物采集速度','铁矿采集速度','煤矿采集速度',
-    '木材产量','食物产量','铁矿产量','煤矿产量','建造速度','研究速度','治疗速度',
+    '木材产量','食物产量','铁矿产量','煤矿产量','建造速度','研究速度','治疗速度','治疗士兵消耗资源减少',
     '降低太学院开发消耗','降低所有建筑建造消耗','兵营训练容量','兵营训练速度',
     '训练士兵消耗资源减少','训练骑兵资源消耗减少','训练弓兵资源消耗减少',
     '训练步兵资源消耗减少',
@@ -139,6 +141,7 @@ class Item:
         return f'{category} #{self.id:04d}' if self.id else category
 
 class Store:
+    seed_names = NAME_CATEGORIES
     def __init__(self,path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True,exist_ok=True)
@@ -159,7 +162,7 @@ class Store:
             if 'level' not in {r[1] for r in self.conn.execute('PRAGMA table_info(items)')}:
                 self.conn.execute("ALTER TABLE items ADD COLUMN level TEXT NOT NULL DEFAULT ''")
             self.conn.executemany('INSERT OR IGNORE INTO categories VALUES(?)',[(v,) for v in DEFAULT_CATEGORIES])
-            self.conn.executemany('INSERT OR IGNORE INTO collection_names VALUES(?,?)',NAME_CATEGORIES.items())
+            self.conn.executemany('INSERT OR IGNORE INTO collection_names VALUES(?,?)',self.seed_names.items())
             self.conn.executemany('INSERT OR IGNORE INTO attributes VALUES(?,?,1)',[(v,'%' if v!='兵营训练容量' else '') for v in SEED_ATTRS])
     def close(self): self.conn.close()
     def get_setting(self,key,default=None):
@@ -509,7 +512,7 @@ class Store:
             if reset_rules:
                 self.conn.execute('DELETE FROM attributes');self.conn.execute('DELETE FROM categories')
                 self.conn.execute('DELETE FROM collection_names')
-                self.conn.executemany('INSERT INTO collection_names VALUES(?,?)',NAME_CATEGORIES.items())
+                self.conn.executemany('INSERT INTO collection_names VALUES(?,?)',self.seed_names.items())
                 self.conn.executemany('INSERT INTO categories VALUES(?)',[(v,) for v in DEFAULT_CATEGORIES])
                 self.conn.executemany('INSERT INTO attributes VALUES(?,?,1)',[(v,'%' if v!='兵营训练容量' else '') for v in SEED_ATTRS])
             if reset_settings:self.conn.execute('DELETE FROM settings')

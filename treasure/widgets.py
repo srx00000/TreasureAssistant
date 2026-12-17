@@ -10,8 +10,8 @@ class StatRows(ttk.Frame):
         self.names=sorted({n for n,u in ATTRIBUTE_CATALOG})
         controls=ttk.Frame(self);controls.pack(side='bottom',fill='x')
         self.name=tk.StringVar();self.value=tk.StringVar()
-        self.name_box=ttk.Combobox(controls,textvariable=self.name,values=[self.t(n) for n in self.names]);self.name_box.pack(fill='x',pady=(4,3))
-        self.name_box.bind('<KeyRelease>',self.filter_names)
+        self.name_box=ttk.Combobox(controls,state='readonly',textvariable=self.name,values=[self.t(n) for n in self.names]);self.name_box.pack(fill='x',pady=(4,3))
+        self.name_box.bind('<<ComboboxSelected>>',self.sync_unit)
         row=ttk.Frame(controls);row.pack(fill='x')
         ttk.Label(row,text=self.t('數值')).pack(side='left');ttk.Entry(row,textvariable=self.value,width=12).pack(side='left',padx=5)
         self.unit=ttk.Combobox(row,state='readonly',values=['%',self.t('固定數量')],width=10);self.unit.current(0);self.unit.pack(side='left',padx=4)
@@ -26,12 +26,13 @@ class StatRows(ttk.Frame):
         scroll.pack(side='right',fill='y');self.tree.pack(side='left',fill='both',expand=True)
         self.tree.bind('<<TreeviewSelect>>',self.select);self.tree.bind('<Double-1>',lambda e:self.name_box.focus_set())
         self.set_stats(stats)
-    def filter_names(self,event=None):
-        query=norm(self.name.get());self.name_box['values']=[self.t(n) for n in self.names if query in norm(n)]
+    def sync_unit(self,event=None):
+        self.unit.current(1 if norm(self.name.get())=='兵营训练容量' else 0)
     def read_input(self):
         if not self.name.get().strip() or not self.value.get().strip():raise ValueError(self.t('請填寫詞條名稱與數值。'))
         unit='%' if self.unit.current()==0 else '';value=self.value.get().strip().lstrip('+')
         if unit=='%' and value.endswith('%'):value=value[:-1]
+        if (norm(self.name.get()),unit) not in ATTRIBUTE_CATALOG:raise ValueError(self.t('請選擇固定詞條及正確單位。'))
         try:return Stat(self.name.get(),value,unit)
         except (ValueError,InvalidOperation):raise ValueError(self.t('數值請填有效數字；百分比與固定數量在單位欄選擇。')) from None
     def values(self,stat):return self.t(stat.name),stat.value,stat.unit

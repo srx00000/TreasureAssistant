@@ -11,13 +11,15 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from decimal import Decimal
 from difflib import SequenceMatcher
-from .core import Store, Advisor, Item, Stat, norm, traditional, fmt, CATEGORY_GROUPS, CATEGORY_BADGE_READINGS, category_group
+from .fixed import FixedStore as Store, NAMES, canonicalize, problems, require
+from .recognition import recognize_panel, signature as scan_signature
+from .core import Advisor, Item, Stat, norm, traditional, fmt, CATEGORY_GROUPS, CATEGORY_BADGE_READINGS, category_group
 from .ocr import Engine, parse, preferred_preview, monitor_thumbnail
 from .widgets import StatRows
 from .capture import overlaps, safe_position, request_frame, modal_blocks_capture
 
 APP_ROOT=Path(__file__).resolve().parent.parent
-VERSION='0.6.5'
+VERSION='0.6.6'
 STATES={'keep':'建議保留','tie':'並列備選','candidate':'可回收候選','review':'待核對','multi':'多用途保留'}
 ROW_STATES={'unique':'本欄位最高／唯一','tie':'並列最高','lower':'已有較高值','unknown':'比較規則待核對'}
 
@@ -40,6 +42,8 @@ class App:
         self.last_scan=None;self.demo=demo;self.closed=False;self.ignore_scans=False
         self.monitoring=False;self.editor_open=False;self.editor_window=None;self.owned_windows=[root];self.tickets=[]
         self.poll_after=None;self.capture_afters={};self.selection_after=None
+        self.enhance_enabled=self.store.get_setting('enhance_ocr',True)
+        self.enhance=tk.BooleanVar(value=self.enhance_enabled)
         self.autosave=tk.BooleanVar(value=self.store.get_setting('autosave',True))
         self.auto_dock=tk.BooleanVar(value=self.store.get_setting('auto_dock',True));self.topmost=tk.BooleanVar(value=self.store.get_setting('topmost',False))
         root.title(self.t('藏品助手')+' '+VERSION+(' · DEMO' if demo else ''))
@@ -117,7 +121,7 @@ class App:
         self.button(bar,'確認本件',self.confirm_current).pack(side='left',padx=(0,7))
         self.button(bar,'編輯／補正',self.edit_current).pack(side='left',padx=(0,7))
         self.reuse_button=self.button(bar,'沿用既有',self.reuse_existing);self.reuse_button.pack(side='left');self.reuse_button.configure(state='disabled')
-        self.wrapped(footer,text='確認即視為已核對完整屬性；新屬性預設越高越好。').pack(fill='x',pady=(5,0))
+        self.wrapped(footer,text='請核對戰力和各列數值。缺漏時請用「編輯／補正」。').pack(fill='x',pady=(5,0))
     def build_plan(self):
         bar=ttk.Frame(self.plan_tab);bar.pack(fill='x')
         self.plan_mode=ttk.Combobox(bar,state='readonly',values=[self.t('單項專精'),self.t('多用途加權')],width=12)
@@ -188,6 +192,10 @@ class App:
         self.region_label=self.wrapped(capture,text='尚未選區');self.region_label.pack(fill='x',pady=4)
         ttk.Checkbutton(capture,text=self.t('助手重疊時自動移到選區旁'),variable=self.auto_dock,command=lambda:self.store.setting('auto_dock',self.auto_dock.get())).pack(anchor='w')
         ttk.Checkbutton(capture,text=self.t('視窗置頂'),variable=self.topmost,command=lambda:self.guard(self.save_topmost)).pack(anchor='w')
+        def set_enhance():
+            self.enhance_enabled=self.enhance.get()
+            self.store.setting('enhance_ocr',self.enhance_enabled)
+        ttk.Checkbutton(self.settings_tab,text=self.t('小字或不清楚時放大重讀（較慢）'),variable=self.enhance,command=set_enhance).pack(anchor='w')
         ttk.Checkbutton(self.settings_tab,text=self.t('清楚且重複一致的資料自動收錄'),variable=self.autosave,command=lambda:self.store.setting('autosave',self.autosave.get())).pack(anchor='w',pady=7)
         row=ttk.Frame(self.settings_tab);row.pack(fill='x')
         ttk.Label(row,text=self.t('介面語言')).pack(side='left',padx=(0,8));lang=ttk.Combobox(row,state='readonly',values=['繁體中文','简体中文'],width=12)
@@ -195,7 +203,7 @@ class App:
         for pair in [[('匯入圖片',self.import_images),('診斷／辨識文字',self.show_scan_text)],[('匯出持有庫',self.export),('匯入持有庫',self.import_data)],[('屬性規則',self.show_definitions),('資料管理',self.database_manager),('重新整理',self.refresh)]]:
             row=ttk.Frame(self.settings_tab);row.pack(fill='x',pady=(8,0))
             for title,fn in pair:self.button(row,title,fn).pack(side='left',padx=(0,7))
-        self.wrapped(self.settings_tab,text='擷取時會暫時隱藏重疊的助手視窗，不保存截圖。只在自己的藏品頁使用；遊戲移動或縮放後請重選區。').pack(fill='x',pady=10)
+        self.wrapped(self.settings_tab,text='固定 12 類、47 個名稱、36 項詞條。無法對應時只預覽。請框選完整詳情，移動或縮放後重選。').pack(fill='x',pady=10)
     def save_topmost(self):
         self.store.setting('topmost',self.topmost.get());self.root.attributes('-topmost',self.topmost.get())
     def switch_language(self,lang):
@@ -320,7 +328,7 @@ class App:
         idx=self.result_choice.current()
         if 0<=idx<len(self.pending):self.current=self.pending[idx];self.show_comparison(self.current)
     def show_comparison(self,item):
-        matched=self.item_map.get(item.id) if item.id is not None and item.draft_id is None else next((i for i in self.items if i.fingerprint()==item.fingerprint()),None);compare_item=matched or item
+        matched=self.item_map.get(item.id) if item.id is not None and item.draft_id is None else next((i for i in self.items if i.name==item.name and i.fingerprint()==item.fingerprint()),None);compare_item=matched or item
         verdict=self.advisor.verdict(compare_item)
         self.item_heading.configure(text=self.item_description(compare_item))
         self.reuse_button.configure(state='normal' if item.suspected_id in self.item_map else 'disabled')
@@ -328,7 +336,10 @@ class App:
         self.compare_tree.delete(*self.compare_tree.get_children());self.comparison_rows={}
         for row in self.advisor.compare(compare_item):
             rid=self.compare_tree.insert('','end',values=(self.t(row.stat.name),fmt(row.stat.value,row.stat.unit),fmt(row.best_other,row.stat.unit) if row.best_other is not None else '—'),tags=(row.state,));self.comparison_rows[rid]=row
-        if item.observation_note:self.scan_notice.set(self.t(item.observation_note))
+        if problems(item):self.scan_notice.set(self.t('固定清單核對失敗，請編輯／補正。')+self.t(problems(item)[0]))
+        elif self.last_scan and self.last_scan.diagnostics.get('conflict') and any(item is i for i in self.last_scan.items):
+            self.scan_notice.set(self.t('兩次辨識不一致，僅預覽。請重擷取或編輯／補正。'))
+        elif item.observation_note:self.scan_notice.set(self.t(item.observation_note))
         elif compare_item.category in CATEGORY_BADGE_READINGS:
             self.scan_notice.set(self.t('原類別是已知誤讀，請用「編輯／補正」核對建議類別。'))
         elif compare_item.confirmed:self.scan_notice.set(self.t('本件已確認；可繼續辨識其他藏品。'))
@@ -399,6 +410,9 @@ class App:
         if self.editor_window and self.editor_window.winfo_exists():self.editor_window.destroy()
         self.editor_window=None;self.editor_open=False
     def show_editor(self,item,from_inventory=False):
+        from dataclasses import replace
+        item=replace(item,stats=[replace(st) for st in item.stats],warnings=list(item.warnings))
+        canonicalize(item,suggestions=True,conflict=any('不一致' in w for w in item.warnings))
         self.stop();self.close_editor();self.editor_previous_current=self.current;self.editor_from_inventory=from_inventory;self.editor_open=True;self.current=item;self.edit_id=item.id;self.edit_draft_id=item.draft_id
         matched=next((i for i in self.items if i.id==item.id),None)
         if matched:item.quantity=matched.quantity
@@ -408,26 +422,42 @@ class App:
         suggested_category = CATEGORY_BADGE_READINGS.get(item.category, item.category)
         if suggested_category != item.category:
             all_warnings.insert(0, f'原類別為「{item.category}」，請核對建議類別「{suggested_category}」。')
-        warnings='\n'.join(all_warnings[:2])+((self.t('\n另有 ')+str(len(all_warnings)-2)+self.t(' 項原因，可在診斷頁查看。')) if len(all_warnings)>2 else '') or self.t('核對類別、全部屬性及單位；名稱、品質、戰力可留空。')
+        warnings='\n'.join(all_warnings[:2])+((self.t('\n另有 ')+str(len(all_warnings)-2)+self.t(' 項原因，可在診斷頁查看。')) if len(all_warnings)>2 else '') or self.t('核對類別、全部屬性及單位；請從固定清單選名稱。')
         self.wrapped(body,text=warnings).pack(fill='x',pady=(0,8))
         self.fields={}
         row=ttk.Frame(body);row.pack(fill='x')
         for key,label,width in [('category','擺放類別',16),('quantity','件數',5)]:
             ttk.Label(row,text=self.t(label)).pack(side='left',padx=(0,6));v=tk.StringVar(value=self.t(suggested_category) if key=='category' else str(item.quantity));self.fields[key]=v
-            widget=ttk.Combobox(row,textvariable=v,values=[self.t(c) for c in self.store.category_choices()],width=width) if key=='category' else ttk.Entry(row,textvariable=v,width=width)
+            widget=ttk.Combobox(row,textvariable=v,state='readonly',values=[self.t(c) for c in self.store.category_choices()],width=width) if key=='category' else ttk.Entry(row,textvariable=v,width=width)
             widget.pack(side='left',padx=(0,10))
+            if key=='category':category_box=widget
         self.equipped=tk.BooleanVar(value=item.equipped);ttk.Checkbutton(body,text=self.t('目前生效中'),variable=self.equipped).pack(anchor='w',pady=5)
         self.stat_rows=StatRows(body,item.stats,self.t,self.guard);self.stat_rows.pack(fill='both',expand=True,pady=5)
         if item.suspected_id in self.item_map:self.button(body,'載入既有資料供比對',self.load_existing_editor).pack(anchor='w',pady=3)
-        meta=ttk.LabelFrame(body,text=self.t('名稱與品階（未顯示可留空）'),padding=6);meta.pack(fill='x',pady=5)
+        meta=ttk.LabelFrame(body,text=self.t('固定名稱與品階'),padding=6);meta.pack(fill='x',pady=5)
         for rownum,key in enumerate(('name','quality','level','power')):
             label={'name':'藏品名稱','quality':'品階／品質','level':'等級','power':'戰力'}[key];ttk.Label(meta,text=self.t(label)).grid(row=rownum,column=0,sticky='w',padx=(0,8))
             value = '折觥' if key == 'name' and item.name == '折' and suggested_category == '青铜觥' else getattr(item,key)
             v=tk.StringVar(value=self.t(value));self.fields[key]=v
-            widget=ttk.Combobox(meta,textvariable=v,values=[self.t(q) for q in ('普通','精良','稀有','史诗','传奇')]) if key=='quality' else ttk.Entry(meta,textvariable=v)
+            if key=='name':
+                name_box=widget=ttk.Combobox(meta,textvariable=v,state='readonly')
+                def names_for_slot(event=None):
+                    slot=norm(self.fields['category'].get())
+                    opts=[n for n,c in NAMES.items() if not slot or c==slot]
+                    name_box['values']=[self.t(n) for n in opts or list(NAMES)]
+                    if event and norm(self.fields['name'].get()) not in opts:self.fields['name'].set('')
+                def sync_slot(event):
+                    self.fields['category'].set(self.t(NAMES[norm(self.fields['name'].get())]))
+                    names_for_slot()
+                category_box.bind('<<ComboboxSelected>>',names_for_slot)
+                name_box.bind('<<ComboboxSelected>>',sync_slot)
+                names_for_slot()
+                self.refresh_names=names_for_slot
+            else:
+                widget=ttk.Combobox(meta,textvariable=v,state='readonly',values=[self.t(q) for q in ('普通','精良','稀有','史诗','传奇')]) if key=='quality' else ttk.Entry(meta,textvariable=v)
             widget.grid(row=rownum,column=1,sticky='ew',pady=2)
         meta.columnconfigure(1,weight=1)
-        self.reviewed=tk.BooleanVar(value=False);ttk.Checkbutton(body,text=self.t('已核對完整屬性；新屬性以數值越高越好'),variable=self.reviewed).pack(anchor='w',pady=5)
+        self.reviewed=tk.BooleanVar(value=False);ttk.Checkbutton(body,text=self.t('已核對名稱、數值、單位及可見屬性'),variable=self.reviewed).pack(anchor='w',pady=5)
         bar=ttk.Frame(body);bar.pack(fill='x')
         self.button(bar,'儲存已核對',self.save_reviewed).pack(side='left',padx=(0,6));self.button(bar,'暫存待核對',lambda:self.save_reviewed(False)).pack(side='left');self.button(bar,'關閉',self.close_editor).pack(side='right')
     def load_existing_editor(self):
@@ -435,6 +465,7 @@ class App:
         if target is None:raise ValueError(self.t('對應資料已移除。'))
         self.stat_rows.set_stats(target.stats)
         for key in ('category','name','quality','level','power'):self.fields[key].set(self.t(getattr(target,key)))
+        self.refresh_names()
         self.fields['quantity'].set(str(target.quantity));self.equipped.set(target.equipped);self.edit_id=target.id
     def read_editor(self):
         stats=self.stat_rows.get_stats()
@@ -444,6 +475,7 @@ class App:
     def save_reviewed(self,confirmed=True):
         if confirmed and not self.reviewed.get():raise ValueError(self.t('請先核對完整屬性，再勾選核對完成。'))
         item=self.read_editor();item.id=self.edit_id
+        require(item)
         raw=self.store.draft_text(self.edit_draft_id) if self.edit_draft_id is not None else self.last_scan.text if self.last_scan else ''
         if not confirmed:
             item.complete=False;item.source='manual-draft';item.warnings=[self.t('手動暫存，請核對完整屬性後確認。')]
@@ -470,7 +502,7 @@ class App:
         if self.current is not None and self.current.draft_id is not None:
             raw=self.store.draft_text(self.current.draft_id)
             from .ocr import Scan
-            self.last_scan=Scan('detail',[self.current],[],raw)
+            if not self.last_scan or self.current not in self.last_scan.items:self.last_scan=Scan('detail',[self.current],[],raw)
         if not self.last_scan:raise ValueError(self.t('尚無辨識結果；先擷取一次或匯入圖片。'))
         win=self.own(tk.Toplevel(self.root));win.title(self.t('診斷／辨識文字'));win.geometry('520x520')
         text=tk.Text(win,wrap='word',font=(self.font,10));text.pack(fill='both',expand=True)
@@ -480,7 +512,7 @@ class App:
     def show_definitions(self):
         self.stop();win=self.own(tk.Toplevel(self.root));win.title(self.t('屬性比較規則'));win.geometry('580x500')
         body=ttk.Frame(win,padding=10);body.pack(fill='both',expand=True)
-        self.wrapped(body,text='新屬性先標為待核對，確認比較方向後才參與配裝。').pack(fill='x',pady=5)
+        self.wrapped(body,text='下列為固定詞條。選擇「待核對」可暫停該詞條的配裝比較。').pack(fill='x',pady=5)
         self.def_tree=self.make_tree(body,['name','unit','direction'],['屬性','單位','規則'],[310,70,120],height=10)
         bar=ttk.Frame(body);bar.pack(fill='x',pady=8)
         for title,d in [('越高越好',1),('越低越好',-1),('待核對',0)]:self.button(bar,title,lambda d=d:self.set_direction(d)).pack(side='left',padx=(0,8))
@@ -489,7 +521,6 @@ class App:
         if self.def_tree is None or not self.def_tree.winfo_exists():return
         self.def_tree.delete(*self.def_tree.get_children());self.def_rows=[]
         for (n,u),d in self.catalog_definitions.items():
-            if not any(any((s.name,s.unit)==(n,u) for s in i.stats) for i in self.items+self.draft_records):continue
             rid=str(len(self.def_rows));self.def_rows.append((n,u));self.def_tree.insert('','end',iid=rid,values=(self.t(n),u or self.t('數量'),self.t({1:'越高越好',-1:'越低越好',0:'待核對'}[d])))
     def set_direction(self,direction):
         for row in self.def_tree.selection():
@@ -588,9 +619,9 @@ class App:
         self.wrapped(body,text='清空持有庫會刪除藏品和草稿，編號從 0001 重起；保留語言、選區與屬性規則。').pack(fill='x',pady=5)
         self.button(body,'清空持有庫與待核對資料',lambda:self.clear_inventory(win)).pack(anchor='w',pady=7)
         ttk.Separator(body).pack(fill='x',pady=8)
-        self.wrapped(body,text='重設資料庫會再清除自訂屬性、類別與擷取設定，回到初始狀態；不影響遊戲。').pack(fill='x',pady=5)
+        self.wrapped(body,text='重設資料庫會再清除屬性方向與擷取設定，回到初始狀態；不影響遊戲。').pack(fill='x',pady=5)
         self.button(body,'重設資料庫（含設定）',lambda:self.clear_inventory(win,reset=True)).pack(anchor='w',pady=7)
-        self.wrapped(body,text='刪除不會自動保存舊資料副本；若要保留，請先在設定匯出持有庫。').pack(fill='x',pady=8)
+        self.wrapped(body,text='清空或重設前會先驗證備份，存放於資料目錄的 backups 資料夾。').pack(fill='x',pady=8)
         self.button(body,'關閉',win.destroy).pack(anchor='e')
     def refresh_database_summary(self):
         if not hasattr(self,'database_summary'):return
@@ -599,15 +630,17 @@ class App:
         from tkinter import simpledialog
         self.pause_writes()
         marker='RESET' if reset else 'CLEAR'
-        prompt=self.t('此操作將清除全部藏品與待核對草稿')+self.t('，以及自訂規則、類別與設定。' if reset else '，保留目前設定。')+'\n'+self.t('正式紀錄與草稿編號均從 0001 重新開始。')+'\n'+self.t('資料不會自動備份。請輸入 ')+marker+self.t(' 確認：')
+        prompt=self.t('此操作將清除全部藏品與待核對草稿')+self.t('，以及屬性方向與擷取設定。' if reset else '，保留目前設定。')+'\n'+self.t('正式紀錄與草稿編號均從 0001 重新開始。')+'\n'+self.t('將先備份至 backups，並清除非固定清單的舊字樣。請輸入 ')+marker+self.t(' 確認：')
         answer=simpledialog.askstring(self.t('重設資料庫' if reset else '清空持有庫'),prompt,parent=parent or self.root)
         if answer is None:return
         if answer!=marker:raise ValueError(self.t('確認文字不符，沒有刪除任何資料。'))
-        self.store.clear(reset_rules=reset,reset_settings=reset)
+        backup=self.store.backup_and_clear(reset)
         if reset:
+            self.enhance_enabled=True;self.enhance.set(True)
             self.region=None;self.plan_goals=[];self.plan_mode.current(0);self.plan_group.current(0);self.autosave.set(True);self.auto_dock.set(True);self.topmost.set(False);self.root.attributes('-topmost',False)
         self.reset_preview();self.refresh();self.refresh_database_summary()
         self.status.set(self.t('資料庫已重設，請重新選區；編號已歸零。' if reset else '藏品和草稿已清空，設定保留；編號已歸零。'))
+        self.status.set(self.status.get()+self.t(' 備份：')+backup.name)
     def ensure_idle(self):
         if self.worker and self.worker.is_alive():raise ValueError(self.t('目前正在辨識；請按停止並稍候完成。'))
         if self.editor_open:raise ValueError(self.t('請先完成核對並關閉核對視窗。'))
@@ -627,8 +660,7 @@ class App:
         self.worker=threading.Thread(target=work,daemon=True);self.worker.start();self.worker_ui()
     def category_map(self):return self.store.name_categories()
     def run_image(self,image,source,mapping):
-        with self.engine_lock:lines=self.engine.recognize(image)
-        result=parse(lines,(mapping|self.known_categories).get,image=image)
+        with self.engine_lock:result=recognize_panel(self.engine,image,self.enhance_enabled)
         for i in result.items:i.source=source if source=='import' else result.mode
         return result
     def capture_once(self):
@@ -657,9 +689,7 @@ class App:
                     if diff>.7:stable=0;finished=False;seen='';repeat=0
                     else:stable+=1
                     if stable>=1 and not finished:
-                        result=self.run_image(image,'capture',mapping);signature='|'.join(i.fingerprint() for i in result.items)
-                        if result.mode=='appraisal' and signature:
-                            signature='appraisal:'+signature+'|'+result.items[0].name+str(bool(result.items[0].warnings))
+                        result=self.run_image(image,'capture',mapping);signature=scan_signature(result)
                         repeat=repeat+1 if signature and signature==seen else 1;seen=signature
                         if not self.cancel.is_set():self.events.put(('scan',result,repeat))
                         if repeat>=2 or not result.items:finished=True
@@ -715,7 +745,7 @@ class App:
                 ticket.finish(image,error)
         self.capture_afters[ticket]=self.root.after(180 if changed else 0,grab)
     def prepare_item(self,item):
-        defs=self.store.definitions()
+        defs=self.store.catalog_definitions()
         for stat in item.stats:
             if (stat.name,stat.unit) not in defs:
                 similar=[n for n,u in defs if u==stat.unit and n!=stat.name and SequenceMatcher(None,n,stat.name).ratio()>=.78]
@@ -731,8 +761,11 @@ class App:
                 elif event[0]=='done':self.monitoring=False;self.worker_ui()
                 elif event[0]=='scan':
                     if self.ignore_scans:continue
-                    scan,repeat=event[1:];saved=False
+                    scan,repeat=event[1:];saved=False;blocked=0
                     for item in scan.items:
+                        if problems(item) or getattr(scan,'diagnostics',{}).get('conflict'):
+                            blocked+=1
+                            continue
                         self.prepare_item(item)
                         auto=repeat>=2 and self.autosave.get() and item.complete and not item.warnings
                         kind,record_id=self.store.observe(item,confirmed=bool(auto),raw_text=scan.text)
@@ -741,7 +774,10 @@ class App:
                         saved=True
                     if saved:self.refresh()
                     if not self.editor_open:self.display_scan(scan)
-                    if not scan.items:self.status.set(self.convert(scan.messages[0]) if scan.messages else self.t('尚無可配對屬性，未寫入持有庫。'))
+                    if blocked:
+                        if self.monitoring and repeat>=2:self.pause_writes()
+                        self.status.set(self.t('有 ')+str(blocked)+self.t(' 件僅預覽，未寫入。請重擷取或編輯／補正。'))
+                    elif not scan.items:self.status.set(self.convert(scan.messages[0]) if scan.messages else self.t('尚無可配對屬性，未寫入持有庫。'))
                     else:
                         known={i.fingerprint() for i in self.items if i.confirmed}
                         confirmed=sum(i.id in self.item_map and self.item_map[i.id].confirmed for i in scan.items)
@@ -788,10 +824,13 @@ class App:
         draft_objects=[Item(v.get('category',''),v.get('name',''),v.get('quality',''),str(v.get('power','')),[Stat(**a) for a in v.get('stats',[])],source='import',quantity=int(v.get('quantity',1)),warnings=v.get('warnings',[])+['匯入資料待核對'],complete=False,level=str(v.get('level',''))) for v in data.get('drafts',[])]
         definitions=[(norm(d['name']),d['unit'],int(d['direction'])) for d in data.get('attributes',[])]
         if any(d not in (-1,0,1) or u not in ('','%') for n,u,d in definitions):raise ValueError(self.t('屬性規則格式錯誤'))
+        for obj in objects+draft_objects:
+            canonicalize(obj)
+            require(obj)
         if not messagebox.askyesno(self.t('匯入持有庫'),self.t('匯入會合併資料；相同資料不增加件數。匯入藏品先列為待核對，避免舊庫存誤判。'),parent=self.root):return
         self.store.backup(self.data/'before-import.sqlite3')
         for n,u,d in definitions:
-            if (n,u) not in self.definitions:self.store.define(n,u,0)
+            if (n,u) in self.catalog_definitions and (n,u) not in self.definitions:self.store.define(n,u,0)
         for item in objects:
             item.complete=False;item.warnings=['匯入資料待核對'];self.store.observe(item,confirmed=False)
         for item,raw in zip(draft_objects,data.get('drafts',[])):self.store.stage(item,raw.get('raw_text',''))

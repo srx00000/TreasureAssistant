@@ -287,21 +287,25 @@ def parse(lines:list[Line],category_for_name=None,*,image=None):
         if unpaired:warnings.append('有數值缺少對應屬性名稱：'+'、'.join(unpaired))
         if missing_labels:warnings.append('屬性缺少可讀數值：'+'、'.join(missing_labels))
         if bad_numbers:warnings.append('數值文字未能解析：'+'、'.join(l.text for l in bad_numbers))
-        hidden=any('未揭示' in l.text or '隐藏属性' in l.text for l in body)
+        hidden=any(any(m in l.text for m in ('待揭示','未揭示','隐藏属性','待揭露')) for l in body)
         if hidden:warnings.append('存在未揭示屬性')
         if not category:warnings.append('擺放類別未讀到，請在核對頁選擇')
         if not quality:warnings.append('品質未讀到；可核對屬性後手動保存')
-        if not name:warnings.append('名稱未讀到（次要資訊，可留空）')
+        if not name:warnings.append('名稱未讀到，請選擇固定名稱。')
         if not power:warnings.append('戰力未讀到（次要資訊，可留空）')
         if appraisal and any((s.name,s.unit) not in ATTRIBUTE_CATALOG for s in stats):
             warnings.append('鑑定詞條或單位不在固定清單，請核對。')
-        expected={'精良':2,'稀有':3,'史诗':4,'传奇':5}.get(quality)
+        expected={'普通':1,'精良':2,'稀有':3,'史诗':4,'传奇':5}.get(quality)
         if appraisal and quality and len(stats)!=expected:
             warnings.append('鑑定底色與詞條數不符，請核對品質及完整屬性。')
         if expected is None or len(stats)!=expected:warnings.append('請核對屬性是否完整；已配對 '+str(len(stats))+' 項')
         if len({(s.name,s.unit) for s in stats})!=len(stats):warnings.append('存在重複屬性')
         if min(scores)<.90:warnings.append('部分文字不清楚，請核對')
         diagnostics['columns'].append({'column':idx+1,'numeric_rows':len(values),'paired_attributes':len(stats),'unpaired_values':unpaired,'missing_category':not bool(category),'missing_quality':not bool(quality),'unpaired_labels':missing_labels,'unreadable_numbers':[l.text for l in bad_numbers]})
+        diagnostics['columns'][-1]['original_name']=original_name
+        if not appraisal and power_lines:
+            power_read=min(power_lines,key=lambda l:abs(l.y-(header.y-25)))
+            if power_read.confidence<.90:warnings.append('戰力辨識信心不足，請核對。')
         if badge_text:diagnostics['columns'][-1]['raw_category_badge']=badge_text
         if category_conflict:diagnostics['columns'][-1]['category_conflict']=True
         if name_candidates:diagnostics['columns'][-1]['name_candidates']=list(name_candidates)
