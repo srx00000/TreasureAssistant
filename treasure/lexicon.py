@@ -25,5 +25,11 @@ ALIASES = {
     '折能':'折觥','折觚':'折觥','折舰':'折觥','折触':'折觥',
     '凤鸟纹兄能':'凤鸟纹兕觥','龙纹兄舰':'龙纹兕觥',
 }
+# Several low-resolution title fonts lose the bottom of 酉 and the top of 簋.
+# Apply only to the complete three-character name, never as global substitutions.
+SHI_YOU_READINGS={'师'+middle+end for middle in ('西','酉')
+                  for end in ('簋','篮','盒','算','签','簠')
+                  if '师'+middle+end!='师酉簋'}
+ALIASES.update(dict.fromkeys(SHI_YOU_READINGS,'师酉簋'))
 BADGES={'青钢篮':'青铜簋','青铜算':'青铜簋','青钢算':'青铜簋','青钢觥':'青铜觥','青铜舰':'青铜觥'}
 COUNTS={'普通':1,'精良':2,'稀有':3,'史诗':4,'传奇':5}

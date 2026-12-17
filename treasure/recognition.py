@@ -1,11 +1,31 @@
 """Use the same fixed rules for screen monitoring, single reads and image files."""
 from dataclasses import replace
 from .ocr import parse
+from .replacement import recover_columns
+from .lexicon import SHI_YOU_READINGS
 from .fixed import canonicalize, problems, title, NAMES, CATEGORY_BADGE_READINGS
 
 
 def parse_fixed(lines,image=None):
-    scan=parse(lines,lambda n:NAMES.get(title(n),''),image=image)
+    def decode(source):
+        return parse(source,lambda n:NAMES.get(title(n),''),image=image)
+    scan=decode(lines)
+    if scan.mode not in ('blocked','appraisal','compare'):
+        layout=recover_columns(lines)
+        if layout:
+            rebuilt,headings,center=layout
+            recovered=decode(rebuilt)
+            if recovered.mode=='compare':
+                recovered.text=scan.text
+                recovered.diagnostics['column_recovery']={'headings':headings,'divider':round(center,1)}
+                scan=recovered
+        elif any(l.text=='替换藏品' and any(m.text.startswith(('普通','精良','稀有','史诗','传奇'))
+                     and m.y>l.y for m in lines) for l in lines):
+            # Never present a mixed single-column result as the equipped card.
+            scan.items=[]
+            scan.mode='none'
+            scan.diagnostics['incomplete_comparison']=True
+            scan.messages=['替換頁未能分開兩欄，請框入標題、兩側名稱、戰力和完整屬性。']
     for item in scan.items:
         idx=1 if item.screen_side=='right' else 0
         info=scan.diagnostics['columns'][idx]
@@ -36,6 +56,9 @@ def parse_fixed(lines,image=None):
         if corrections:
             info['corrections']=list(dict.fromkeys(corrections))
         item.warnings=list(dict.fromkeys(item.warnings))
+    if scan.mode=='compare' and not any(i.screen_side=='right' for i in scan.items):
+        scan.messages.insert(0,'右側未讀到，請重新擷取完整替換面板。')
+        for item in scan.items:item.warnings.append(scan.messages[0])
     if scan.mode=='compare' and len({i.category for i in scan.items if i.category})>1:
         for i in scan.items:
             if not any('類別不一致' in w for w in i.warnings):
@@ -65,25 +88,75 @@ def disagree(first,second):
     return False
 
 
-def recognize_panel(engine,image,enhance=True):
-    lines=engine.recognize(image)
-    first=parse_fixed(lines,image)
-    first.diagnostics['ocr_pass']='原圖'
-    if not enhance or first.mode in ('blocked','overview'):return first
-    small=bool(lines) and max(image.size)<=1050 and min(image.size)<460
-    if not (small or not first.items or any(i.warnings or not i.complete for i in first.items)):
-        return first
-    from PIL import Image, ImageFilter
-    factor=min(2.25,1800/max(image.size))
-    if factor<1.12:return first
-    w,h=image.size
-    scaled=image.convert('RGB').resize((round(w*factor),round(h*factor)),Image.Resampling.LANCZOS)
-    scaled=scaled.filter(ImageFilter.UnsharpMask(radius=1.1,percent=85,threshold=4))
-    sx,sy=scaled.width/w,scaled.height/h
-    again=[replace(l,left=l.left/sx,right=l.right/sx,top=l.top/sy,bottom=l.bottom/sy)
-           for l in engine.recognize(scaled)]
-    second=parse_fixed(again,image)
+def corroborate(a,b,ai,bi,mode):
+    """Only waive the generic confidence warning for verified weak glyphs."""
+    weak='部分文字不清楚，請核對'
+    if not a.complete or not b.complete or not a.power or problems(a) or problems(b):return
+    if a.name!=b.name or a.fingerprint()!=b.fingerprint():return
+    if any(w!=weak for w in a.warnings+b.warnings):return
+    if min(ai.get('essential_confidence',0),bi.get('essential_confidence',0))<.90:return
+    if mode=='appraisal':
+        if a.name!='师酉簋':return
+        if not all(info['original_name'] in SHI_YOU_READINGS|{'师酉簋'}
+                   and info.get('title_confidence',0)>=.70 for info in (ai,bi)):return
+    elif mode=='compare':
+        if not (ai.get('weak_suffix') or bi.get('weak_suffix')):return
+        if any(st.name!=st.raw for item in (a,b) for st in item.stats):return
+    else:return
+    for item,info in ((a,ai),(b,bi)):
+        if weak in item.warnings:
+            item.warnings.remove(weak)
+            info['corroborated']=True
+
+
+def conflicts(scan,item):
+    diag=getattr(scan,'diagnostics',{})
+    if 'conflicting_sides' in diag:return item.screen_side in diag['conflicting_sides']
+    return bool(diag.get('conflict'))
+
+
+def combine(first,second,factor):
+    # Select a whole card at a time. A disagreement on the equipped item
+    # must never block the independent, matching candidate on the right.
     if second.mode=='blocked':return second
+    if first.mode=='compare' and second.mode=='compare':
+        picked=[];columns=[];bad=[];sources={}
+        for index,side in enumerate(('left','right')):
+            choices=[(r,i) for r in (first,second) for i in r.items if i.screen_side==side]
+            if not choices:
+                columns.append(first.diagnostics['columns'][index])
+                continue
+            if len(choices)==2:
+                a,b=[i for r,i in choices]
+                if disagree(replace(first,items=[a]),replace(second,items=[b])):
+                    bad.append(side)
+                else:
+                    corroborate(a,b,first.diagnostics['columns'][index],
+                                second.diagnostics['columns'][index],'compare')
+            src,item=max(choices,key=lambda pair:rank(replace(pair[0],items=[pair[1]])))
+            if side in bad:
+                item.complete=False
+                item.warnings.insert(0,'此側原圖與放大結果有衝突，請重擷取或補正。')
+            sources[side]='原圖' if src is first else '放大'
+            picked.append(item);columns.append(src.diagnostics['columns'][index])
+        diagnostics=dict(first.diagnostics,columns=columns,ocr_pass='左右分欄重讀',
+                         sources=sources,scale=round(factor,2))
+        if bad:diagnostics.update(conflict=True,conflicting_sides=bad)
+        if len({i.category for i in picked if i.category})>1:
+            for i in picked:i.warnings.append('替換兩側類別不一致，請核對。')
+        return replace(first,items=picked,diagnostics=diagnostics,
+                       text='【原圖】\n'+first.text+'\n【放大】\n'+second.text,
+                       messages=[] if any(i.screen_side=='right' for i in picked)
+                                else ['右側未讀到，請重新擷取完整替換面板。'])
+    if first.mode=='appraisal' and second.mode=='appraisal' and first.items and second.items:
+        if not disagree(first,second):
+            corroborate(first.items[0],second.items[0],first.diagnostics['columns'][0],
+                        second.diagnostics['columns'][0],'appraisal')
+    if 'compare' in (first.mode,second.mode) and {first.mode,second.mode}=={'compare','detail'}:
+        result=first if first.mode=='compare' else second
+        result.diagnostics['ocr_pass']='採用雙欄結果（單欄無法交叉驗證）'
+        for i in result.items:i.warnings.append('單次讀取未能分欄，請核對雙欄結果。')
+        return result
     # Never synthesize a card by mixing the values of the two reads.
     result=second if rank(second)>rank(first) else first
     if len(result.items)<max(len(first.items),len(second.items)):
@@ -97,6 +170,27 @@ def recognize_panel(engine,image,enhance=True):
             item.warnings.insert(0,'原圖與放大結果有衝突或缺漏，請核對後再確認。')
             item.complete=False
     return result
+
+
+def recognize_panel(engine,image,enhance=True):
+    lines=engine.recognize(image)
+    first=parse_fixed(lines,image)
+    first.diagnostics['ocr_pass']='原圖'
+    if not enhance or first.mode in ('blocked','overview'):return first
+    small=bool(lines) and max(image.size)<=1050 and min(image.size)<460
+    if not (small or 'column_recovery' in first.diagnostics or not first.items or any(i.warnings or not i.complete for i in first.items)):
+        return first
+    from PIL import Image, ImageFilter
+    factor=min(2.25,1800/max(image.size))
+    if factor<1.12:return first
+    w,h=image.size
+    scaled=image.convert('RGB').resize((round(w*factor),round(h*factor)),Image.Resampling.LANCZOS)
+    scaled=scaled.filter(ImageFilter.UnsharpMask(radius=1.1,percent=85,threshold=4))
+    sx,sy=scaled.width/w,scaled.height/h
+    again=[replace(l,left=l.left/sx,right=l.right/sx,top=l.top/sy,bottom=l.bottom/sy)
+           for l in engine.recognize(scaled)]
+    second=parse_fixed(again,image)
+    return combine(first,second,factor)
 
 
 def signature(scan):

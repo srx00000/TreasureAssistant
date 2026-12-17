@@ -12,14 +12,14 @@ from tkinter import ttk, messagebox, filedialog
 from decimal import Decimal
 from difflib import SequenceMatcher
 from .fixed import FixedStore as Store, NAMES, canonicalize, problems, require
-from .recognition import recognize_panel, signature as scan_signature
+from .recognition import recognize_panel, conflicts, signature as scan_signature
 from .core import Advisor, Item, Stat, norm, traditional, fmt, CATEGORY_GROUPS, CATEGORY_BADGE_READINGS, category_group
 from .ocr import Engine, parse, preferred_preview, monitor_thumbnail
 from .widgets import StatRows
 from .capture import overlaps, safe_position, request_frame, modal_blocks_capture
 
 APP_ROOT=Path(__file__).resolve().parent.parent
-VERSION='0.6.6'
+VERSION='0.6.7'
 STATES={'keep':'建議保留','tie':'並列備選','candidate':'可回收候選','review':'待核對','multi':'多用途保留'}
 ROW_STATES={'unique':'本欄位最高／唯一','tie':'並列最高','lower':'已有較高值','unknown':'比較規則待核對'}
 
@@ -337,7 +337,7 @@ class App:
         for row in self.advisor.compare(compare_item):
             rid=self.compare_tree.insert('','end',values=(self.t(row.stat.name),fmt(row.stat.value,row.stat.unit),fmt(row.best_other,row.stat.unit) if row.best_other is not None else '—'),tags=(row.state,));self.comparison_rows[rid]=row
         if problems(item):self.scan_notice.set(self.t('固定清單核對失敗，請編輯／補正。')+self.t(problems(item)[0]))
-        elif self.last_scan and self.last_scan.diagnostics.get('conflict') and any(item is i for i in self.last_scan.items):
+        elif self.last_scan and conflicts(self.last_scan,item) and any(item is i for i in self.last_scan.items):
             self.scan_notice.set(self.t('兩次辨識不一致，僅預覽。請重擷取或編輯／補正。'))
         elif item.observation_note:self.scan_notice.set(self.t(item.observation_note))
         elif compare_item.category in CATEGORY_BADGE_READINGS:
@@ -763,18 +763,27 @@ class App:
                     if self.ignore_scans:continue
                     scan,repeat=event[1:];saved=False;blocked=0
                     for item in scan.items:
-                        if problems(item) or getattr(scan,'diagnostics',{}).get('conflict'):
+                        if problems(item) or conflicts(scan,item):
                             blocked+=1
                             continue
                         self.prepare_item(item)
                         auto=repeat>=2 and self.autosave.get() and item.complete and not item.warnings
-                        kind,record_id=self.store.observe(item,confirmed=bool(auto),raw_text=scan.text)
+                        try:
+                            kind,record_id=self.store.observe(item,confirmed=bool(auto),raw_text=scan.text)
+                        except ValueError as error:
+                            # A duplicate or legacy row on the left must not hide the right.
+                            item.complete=False
+                            item.warnings.insert(0,str(error))
+                            blocked+=1
+                            continue
                         if kind=='item':item.id=record_id;item.draft_id=None
                         else:item.draft_id=record_id;item.id=None
                         saved=True
                     if saved:self.refresh()
                     if not self.editor_open:self.display_scan(scan)
-                    if blocked:
+                    if scan.mode=='compare' and not any(i.screen_side=='right' for i in scan.items):
+                        self.status.set(self.t('右側未讀到，請重新擷取完整替換面板。'))
+                    elif blocked:
                         if self.monitoring and repeat>=2:self.pause_writes()
                         self.status.set(self.t('有 ')+str(blocked)+self.t(' 件僅預覽，未寫入。請重擷取或編輯／補正。'))
                     elif not scan.items:self.status.set(self.convert(scan.messages[0]) if scan.messages else self.t('尚無可配對屬性，未寫入持有庫。'))

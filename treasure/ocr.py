@@ -40,7 +40,10 @@ def preferred_preview(scan,previous_scan=None,previous_index=-1):
     right=next((i for i,item in enumerate(scan.items) if item.screen_side=='right'),min(1,len(scan.items)-1))
     if previous_scan and previous_scan.mode=='compare' and 0<=previous_index<len(scan.items) and len(previous_scan.items)==len(scan.items):
         old_right=next((i for i,item in enumerate(previous_scan.items) if item.screen_side=='right'),min(1,len(previous_scan.items)-1))
-        if previous_scan.items[old_right].fingerprint()==scan.items[right].fingerprint():return previous_index
+        prior=previous_scan.items[old_right]
+        current=scan.items[right]
+        if (prior.name==current.name and prior.screen_side==current.screen_side
+                and prior.fingerprint()==current.fingerprint()):return previous_index
     return right
 
 def result_lines(results):
@@ -259,7 +262,12 @@ def parse(lines:list[Line],category_for_name=None,*,image=None):
         # Known title glyphs are consistently dropped in the large stylised font.
         trusted_alias=bool(appraisal and original_name in ('龙纹兄','龙纹兄能')
                            and name=='龙纹兕觥' and category=='青铜觥')
+        # Track weak title glyphs and the wrapped suffix separately. They may
+        # be corroborated by another pass. Never relax numeric confidence.
+        essential=[header.confidence] if appraisal else scores.copy()
+        weak_suffix=False
         if appraisal:
+            essential.extend([power_line.confidence,footer.confidence])
             scores.extend([power_line.confidence,footer.confidence])
             if not trusted_alias:scores.extend(l.confidence for l in titles)
             elif min(l.confidence for l in titles)<.80:warnings.append('鑑定名稱不清楚，請核對。')
@@ -282,6 +290,11 @@ def parse(lines:list[Line],category_for_name=None,*,image=None):
             score=min([vl.confidence]+[l.confidence for l in matched])
             try:stats.append(Stat(label,match.group(1).replace(',','.'),match.group(2),score,label))
             except ValueError:unpaired.append(token);continue
+            essential.append(vl.confidence)
+            for part in matched:
+                if part.text=='减少' and len(matched)>1 and .60<=part.confidence<.90 and (label,'%') in ATTRIBUTE_CATALOG:
+                    weak_suffix=True
+                else:essential.append(part.confidence)
             scores.append(score)
         missing_labels=[''.join(l.text for l in group) for j,group in enumerate(groups) if j not in used]
         if unpaired:warnings.append('有數值缺少對應屬性名稱：'+'、'.join(unpaired))
@@ -302,7 +315,11 @@ def parse(lines:list[Line],category_for_name=None,*,image=None):
         if len({(s.name,s.unit) for s in stats})!=len(stats):warnings.append('存在重複屬性')
         if min(scores)<.90:warnings.append('部分文字不清楚，請核對')
         diagnostics['columns'].append({'column':idx+1,'numeric_rows':len(values),'paired_attributes':len(stats),'unpaired_values':unpaired,'missing_category':not bool(category),'missing_quality':not bool(quality),'unpaired_labels':missing_labels,'unreadable_numbers':[l.text for l in bad_numbers]})
-        diagnostics['columns'][-1]['original_name']=original_name
+        info=diagnostics['columns'][-1]
+        info['original_name']=original_name
+        info['essential_confidence']=min(essential)
+        if appraisal:info['title_confidence']=min(l.confidence for l in titles)
+        if weak_suffix:info['weak_suffix']=True
         if not appraisal and power_lines:
             power_read=min(power_lines,key=lambda l:abs(l.y-(header.y-25)))
             if power_read.confidence<.90:warnings.append('戰力辨識信心不足，請核對。')
@@ -340,8 +357,10 @@ class Engine:
     def __init__(self):self.engine=None
     def recognize(self,image):
         import numpy as np
-        from rapidocr_onnxruntime import RapidOCR
         if self.engine is None:
+            import onnxruntime as ort
+            ort.disable_telemetry_events()
+            from rapidocr_onnxruntime import RapidOCR
             self.engine=RapidOCR(intra_op_num_threads=2,inter_op_num_threads=1)
         rgb=image.convert('RGB')
         result,_=self.engine(np.asarray(rgb)[:,:,::-1].copy(),use_cls=False)
